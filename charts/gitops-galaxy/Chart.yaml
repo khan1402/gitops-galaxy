@@ -1,0 +1,32 @@
+# Chart.yaml - identity card of the gitops-galaxy Helm chart.
+#
+# Used by helm (WSL laptop: helm lint / template / install) and by ArgoCD,
+# which renders this chart from Git for every app environment.
+#
+#   version    = version of the CHART (the packaging). Raise it when templates
+#                or default values change (SemVer).
+#   appVersion = version of the APP the chart deploys by default. Used as the
+#                image tag when backend.image.tag / frontend.image.tag is empty.
+#
+# No dependencies: the chart has no sub-charts. A chart that needs another
+# chart (for example a database) lists it under "dependencies:" here (Helm 3+;
+# Helm 2 used a separate requirements.yaml) and "helm dependency update"
+# downloads it into charts/. This project deploys the database separately
+# (CloudNativePG, own ArgoCD Applications), so the app and the database have
+# independent lifecycles.
+apiVersion: v2
+name: gitops-galaxy
+description: GitOps Galaxy - FastAPI backend (system metrics API) and FastAPI/Jinja2 frontend (dashboard)
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+kubeVersion: ">=1.29.0-0"
+keywords:
+  - fastapi
+  - gitops
+  - argocd
+home: https://gitea.kood.tech/zeeshankhan/gitops-galaxy
+sources:
+  - https://gitea.kood.tech/zeeshankhan/gitops-galaxy
+maintainers:
+  - name: zeeshankhan

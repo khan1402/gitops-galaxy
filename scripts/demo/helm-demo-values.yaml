@@ -1,0 +1,20 @@
+# helm-demo-values.yaml - base values for the manual Helm demos (namespace helm-demo).
+#
+# Used on the WSL laptop by helm-values-demo.sh, helm-rollback.sh and
+# helm-test.sh, on top of charts/gitops-galaxy/values.yaml. The helm-demo
+# release is installed with the plain helm CLI, NOT by ArgoCD (see the script
+# headers for why).
+environment: helm-demo
+
+backend:
+  image:
+    tag: "1.0.0"
+frontend:
+  image:
+    tag: "1.0.0"
+  autoscaling:
+    maxReplicas: 3
+
+ingress:
+  enabled: true
+  host: helm-demo.192.168.0.122.nip.io

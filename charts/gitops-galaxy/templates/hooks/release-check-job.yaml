@@ -1,0 +1,88 @@
+{{- /*
+hooks/release-check-job.yaml - Helm lifecycle hook: post-install, post-upgrade.
+
+WHY this hook: "deployed" should mean "users get a working page", not only
+"the pods are Ready". A pod is Ready when its own /health answers, which says
+nothing about the frontend reaching the backend, or about which version
+answers. After every install and upgrade this Job asks the frontend Service
+for the real page "/" (the frontend returns 200 only when its backend call
+worked, 503 otherwise) and checks that the page shows the expected versions:
+  "Frontend <frontend tag>"  and  "Backend <backend tag>"
+If that fails within releaseCheck.timeoutSeconds, the hook fails:
+  - plain Helm: the release is marked "failed" (helm status / helm history)
+  - ArgoCD: Helm's post-install/post-upgrade hooks are mapped to an ArgoCD
+    PostSync hook, so the sync operation is marked failed
+    (see docs/build-log.md, Group 1)
+
+Delete policy:
+  before-hook-creation - remove the previous run before a new one starts
+  hook-succeeded       - remove a successful run; a FAILED run stays, so its
+                         log can be read (kubectl logs job/<name>)
+Values: releaseCheck.*, helperImage, helperResources
+*/ -}}
+{{- if .Values.releaseCheck.enabled }}
+{{- $fe := dict "root" $ "component" "frontend" }}
+{{- $be := dict "root" $ "component" "backend" }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "gitops-galaxy.fullname" . }}-release-check
+  labels:
+    {{- include "gitops-galaxy.helperLabels" (dict "root" $ "component" "release-check") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "0"
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 0                   # one pod; the retries happen inside the script
+  activeDeadlineSeconds: {{ .Values.releaseCheck.timeoutSeconds }}
+  template:
+    metadata:
+      labels:
+        {{- include "gitops-galaxy.helperLabels" (dict "root" $ "component" "release-check") | nindent 8 }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534            # "nobody": busybox needs no user of its own
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: release-check
+          image: "{{ .Values.helperImage.repository }}:{{ .Values.helperImage.tag }}"
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
+          env:
+            - name: URL
+              value: "http://{{ include "gitops-galaxy.componentName" $fe }}:{{ .Values.frontend.service.port }}/"
+            - name: WANT_FRONTEND
+              value: "Frontend {{ include "gitops-galaxy.imageTag" $fe }}"
+            - name: WANT_BACKEND
+              value: "Backend {{ include "gitops-galaxy.imageTag" $be }}"
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              echo "release-check: GET ${URL}"
+              echo "expecting '${WANT_FRONTEND}' and '${WANT_BACKEND}' on the page"
+              i=1
+              while true; do
+                # wget exits non-zero on any HTTP error (503 = backend unreachable)
+                if page="$(wget -q -O - -T 5 "${URL}" 2>&1)"; then
+                  if echo "${page}" | grep -q "${WANT_FRONTEND}" && echo "${page}" | grep -q "${WANT_BACKEND}"; then
+                    echo "try ${i}: HTTP 200, both versions found"
+                    echo "RESULT: PASS - the release serves a working page end to end"
+                    exit 0
+                  fi
+                  echo "try ${i}: HTTP 200, but the expected versions are not on the page yet"
+                else
+                  echo "try ${i}: request failed (${page})"
+                fi
+                i=$((i + 1))
+                sleep 3
+              done
+          resources:
+            {{- toYaml .Values.helperResources | nindent 12 }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+{{- end }}

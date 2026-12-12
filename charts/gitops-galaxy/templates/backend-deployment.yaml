@@ -1,91 +1,62 @@
-# deployment.yaml - the backend API: 1 replica.
-#
-# A Deployment keeps the requested number of pods running. If the pod dies,
-# Kubernetes starts a new one from the same template.
+{{- /*
+backend-deployment.yaml - the backend API (FastAPI, port 3000).
+
+A Deployment keeps the requested number of pods running. If a pod dies,
+Kubernetes starts a new one from the same template. Values: backend.* and the
+shared settings at the top of values.yaml.
+*/ -}}
+{{- $ctx := dict "root" $ "component" "backend" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: backend
-  namespace: app
+  name: {{ include "gitops-galaxy.componentName" $ctx }}
   labels:
-    app.kubernetes.io/name: backend
-    app.kubernetes.io/part-of: gitops-galaxy
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
 spec:
-  replicas: 1
-  revisionHistoryLimit: 5          # old versions kept for "kubectl rollout undo"
+  replicas: {{ .Values.backend.replicaCount }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  # A rollout that makes no progress for this long is reported as failed.
+  progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: backend
-  # Rolling update: start the NEW pod first (maxSurge 1), remove the old one only
-  # when the new one is ready (maxUnavailable 0) -> no downtime, even with 1 replica.
+      {{- include "gitops-galaxy.selectorLabels" $ctx | nindent 6 }}
+  # Rolling update: start the NEW pod first, remove the old one only when the
+  # new one is ready -> no downtime, even with 1 replica.
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+      {{- toYaml .Values.rollingUpdate | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: backend
-        app.kubernetes.io/part-of: gitops-galaxy
+        {{- include "gitops-galaxy.labels" $ctx | nindent 8 }}
     spec:
-      # The app never talks to the Kubernetes API, so it gets no API token.
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001             # the user created in the Dockerfile
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault       # blocks unusual Linux system calls
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: backend
-          image: zeek14/galaxy-backend:initial
-          imagePullPolicy: IfNotPresent
+          image: {{ include "gitops-galaxy.image" $ctx | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
           ports:
             - name: http
-              containerPort: 3000
-          # requests = guaranteed share (used by the scheduler to pick a node)
-          # limits   = hard maximum. Over the CPU limit -> slowed down.
-          #            Over the memory limit -> container killed (OOMKilled) and restarted.
+              containerPort: {{ .Values.backend.containerPort }}
+          env:
+            {{- include "gitops-galaxy.env" $ctx | nindent 12 }}
           resources:
-            requests:
-              cpu: 100m              # 0.1 CPU core
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
+            {{- toYaml .Values.backend.resources | nindent 12 }}
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          # startup  : give the app up to 60 s to boot before the other probes start
-          # readiness: only send traffic when /health answers
-          # liveness : restart the container if /health stops answering
+            {{- toYaml .Values.securityContext | nindent 12 }}
           startupProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 2
-            failureThreshold: 30
+            {{- toYaml .Values.backend.startupProbe | nindent 12 }}
           readinessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 5
-            failureThreshold: 3
+            {{- toYaml .Values.backend.readinessProbe | nindent 12 }}
           livenessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
-          # The only writable folder (the rest of the filesystem is read-only)
+            {{- toYaml .Values.backend.livenessProbe | nindent 12 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}

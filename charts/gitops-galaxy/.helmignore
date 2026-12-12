@@ -1,0 +1,16 @@
+# .helmignore - files Helm leaves out when it packages this chart
+# (helm package / helm install from this folder).
+#
+# ci/ stays in the folder (helm lint and the demos use it) but is not part
+# of the deployable package.
+ci/
+.git/
+.gitignore
+*.swp
+*.bak
+*.tmp
+*.orig
+*~
+.DS_Store
+.vscode/
+.idea/

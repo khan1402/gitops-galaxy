@@ -1,0 +1,5 @@
+# .shellcheckrc - shellcheck settings for this repo (WSL laptop: shellcheck scripts/*.sh ...).
+# Resolve "source=" paths relative to the script's own folder, so the demo
+# scripts' shared helper (scripts/demo/lib.sh) is checked too.
+source-path=SCRIPTDIR
+external-sources=true

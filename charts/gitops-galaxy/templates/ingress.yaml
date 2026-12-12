@@ -1,0 +1,35 @@
+{{- /*
+ingress.yaml - outside access to the frontend through ingress-nginx.
+
+Browser -> VM port 80 -> nginx stream (galaxy-vm) -> ingress-nginx -> this
+rule -> frontend Service -> frontend pod. One Ingress per environment, each
+with its own host name (e.g. app-dev.192.168.0.122.nip.io).
+Values: ingress.*
+*/ -}}
+{{- if .Values.ingress.enabled }}
+{{- $ctx := dict "root" $ "component" "frontend" }}
+{{- $host := required "ingress.host is required when ingress.enabled is true" .Values.ingress.host }}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "gitops-galaxy.fullname" . }}
+  labels:
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: {{ .Values.ingress.path }}
+            pathType: {{ .Values.ingress.pathType }}
+            backend:
+              service:
+                name: {{ include "gitops-galaxy.componentName" $ctx }}
+                port:
+                  name: http
+{{- end }}

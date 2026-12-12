@@ -1,0 +1,126 @@
+# test-job.yaml - Kubernetes Job that proves the database works.
+#
+# Runs in namespace "database", two ways:
+#   1. automatically, by the ArgoCD Application "database" after every sync
+#      (ArgoCD PostSync hook, see the annotations below)
+#   2. on demand, from the WSL laptop: bash scripts/demo/db-test-job.sh
+#
+# What it does, printing each step:
+#   1. connect   - wait until PostgreSQL answers, then log in with the
+#                  credentials Secret the operator generated (galaxy-db-app)
+#   2. create    - create the table job_test (if it does not exist yet)
+#   3. insert    - insert one row with a unique text
+#   4. read back - select that row and compare the text
+# It exits 0 only if every step worked ("RESULT: PASS" in the log).
+#
+# The image is the same PostgreSQL image as the database pod (it contains
+# psql and pg_isready), so the node does not download a second image.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: galaxy-db-test
+  namespace: database
+  labels:
+    app.kubernetes.io/name: galaxy-db-test
+    app.kubernetes.io/component: database-test
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    # ArgoCD hook: run AFTER all other resources of the Application are synced
+    # and healthy (the PostgreSQL "Cluster" must report a healthy state first).
+    argocd.argoproj.io/hook: PostSync
+    # Delete the previous run before creating a new one; a Job's pod template
+    # cannot be changed, so the same name could not be applied again otherwise.
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation
+spec:
+  backoffLimit: 2                   # 3 tries in total, then the Job is "Failed"
+  activeDeadlineSeconds: 120        # never hang: fail after 2 minutes
+  ttlSecondsAfterFinished: 600      # Kubernetes deletes the finished Job after 10 minutes
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: galaxy-db-test
+        app.kubernetes.io/component: database-test
+        app.kubernetes.io/part-of: gitops-galaxy
+    spec:
+      restartPolicy: Never          # a failed try = a new pod (counted by backoffLimit)
+      automountServiceAccountToken: false
+      # Pod Security "restricted" (namespace database): non-root, no privileges.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 26               # the "postgres" user of the CNPG image
+        runAsGroup: 26
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: psql
+          image: ghcr.io/cloudnative-pg/postgresql:18.7-202612070809-minimal-trixie
+          imagePullPolicy: IfNotPresent
+          # psql and pg_isready read the connection from these standard
+          # PG* variables. All values come from the Secret "galaxy-db-app",
+          # which the operator created for the app_dev database.
+          env:
+            - name: PGHOST
+              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: host } }
+            - name: PGPORT
+              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: port } }
+            - name: PGDATABASE
+              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: dbname } }
+            - name: PGUSER
+              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: username } }
+            - name: PGPASSWORD
+              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: password } }
+            - name: PGSSLMODE
+              value: require        # encrypted connection (CNPG serves TLS by default)
+            - name: HOME
+              value: /tmp
+          command: ["/bin/bash", "-c"]
+          args:
+            - |
+              set -euo pipefail
+              # -X: ignore ~/.psqlrc, -q: quiet, -t -A: plain values without table borders
+              sql() { psql -X -q -v ON_ERROR_STOP=1 -t -A -c "$1"; }
+
+              echo "STEP 1/4 connect: ${PGUSER}@${PGHOST}:${PGPORT}/${PGDATABASE}"
+              for i in $(seq 1 30); do
+                pg_isready -q && break
+                echo "  database not ready yet (try ${i}/30) - waiting 2 s"
+                sleep 2
+              done
+              echo "  connected: $(sql 'SELECT version();')"
+
+              echo "STEP 2/4 create table job_test (if missing)"
+              sql "CREATE TABLE IF NOT EXISTS job_test (
+                     id         serial PRIMARY KEY,
+                     note       text NOT NULL,
+                     created_at timestamptz NOT NULL DEFAULT now());"
+              echo "  table job_test exists"
+
+              note="job-run-$(date -u +%Y%m%dT%H%M%SZ)-${HOSTNAME}"
+              echo "STEP 3/4 insert row: ${note}"
+              id="$(sql "INSERT INTO job_test (note) VALUES ('${note}') RETURNING id;")"
+              echo "  inserted with id ${id}"
+
+              echo "STEP 4/4 read the row back"
+              read_back="$(sql "SELECT note FROM job_test WHERE id = ${id};")"
+              echo "  read back: ${read_back}"
+              if [[ "${read_back}" != "${note}" ]]; then
+                echo "RESULT: FAIL - the row read back does not match the row inserted"
+                exit 1
+              fi
+              echo "  rows in job_test so far: $(sql 'SELECT count(*) FROM job_test;')"
+              echo "RESULT: PASS - connect, create, insert and select all worked"
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 16Mi

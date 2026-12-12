@@ -1,0 +1,15 @@
+# ci/image-version-values.yaml - example: deploy a DIFFERENT image version.
+#
+# Used by "helm lint" / "helm template" (scripts/validate.sh) and by the review
+# demo scripts/demo/helm-values-demo.sh (WSL laptop, namespace helm-demo):
+#   helm upgrade gitops-galaxy charts/gitops-galaxy -n helm-demo \
+#     -f scripts/demo/helm-demo-values.yaml -f charts/gitops-galaxy/ci/image-version-values.yaml
+#
+# 0.9.0 is an older build of the same code, pushed to Docker Hub for this demo.
+# The page footer shows "Frontend 0.9.0 · Backend 0.9.0" afterwards.
+backend:
+  image:
+    tag: "0.9.0"
+frontend:
+  image:
+    tag: "0.9.0"

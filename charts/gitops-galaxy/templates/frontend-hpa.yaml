@@ -1,34 +1,37 @@
-# hpa.yaml - Horizontal Pod Autoscaler for the frontend (extra requirement).
-#
-# Every 15 s the HPA reads CPU use from metrics-server and compares it with
-# the pods' CPU REQUEST (100m). Above 50% on average -> add pods; well below
-# -> remove pods. Never fewer than 2, never more than 5.
-#
-# Scale-down waits 60 s (default 300 s) so the demo fits in a 45-min review.
+{{- /*
+frontend-hpa.yaml - Horizontal Pod Autoscaler for the frontend.
+
+Every 15 s the HPA reads CPU use from metrics-server and compares it with the
+pods' CPU REQUEST. Above the target on average -> add pods; well below ->
+remove pods, never outside minReplicas..maxReplicas. Scale-down waits
+scaleDownStabilizationSeconds (default 300 s in Kubernetes) so short dips do
+not remove pods. Values: frontend.autoscaling.*
+*/ -}}
+{{- if .Values.frontend.autoscaling.enabled }}
+{{- $ctx := dict "root" $ "component" "frontend" }}
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
-  name: frontend
-  namespace: app
+  name: {{ include "gitops-galaxy.componentName" $ctx }}
   labels:
-    app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: gitops-galaxy
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
     kind: Deployment
-    name: frontend
-  minReplicas: 2
-  maxReplicas: 5
+    name: {{ include "gitops-galaxy.componentName" $ctx }}
+  minReplicas: {{ .Values.frontend.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.frontend.autoscaling.maxReplicas }}
   metrics:
     - type: Resource
       resource:
         name: cpu
         target:
           type: Utilization
-          averageUtilization: 50
+          averageUtilization: {{ .Values.frontend.autoscaling.targetCPUUtilizationPercentage }}
   behavior:
     scaleUp:
       stabilizationWindowSeconds: 0
     scaleDown:
-      stabilizationWindowSeconds: 60
+      stabilizationWindowSeconds: {{ .Values.frontend.autoscaling.scaleDownStabilizationSeconds }}
+{{- end }}

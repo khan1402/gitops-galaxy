@@ -1,86 +1,71 @@
-# deployment.yaml - the web frontend: 2 replicas behind one Service.
-# (The HPA in hpa.yaml can scale this between 2 and 5 pods.)
+{{- /*
+frontend-deployment.yaml - the web frontend (FastAPI + Jinja2, port 8080).
+
+Several replicas behind one Service; the HPA (frontend-hpa.yaml) may change
+the number of pods at runtime. Values: frontend.* and the shared settings at
+the top of values.yaml.
+*/ -}}
+{{- $ctx := dict "root" $ "component" "frontend" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: frontend
-  namespace: app
+  name: {{ include "gitops-galaxy.componentName" $ctx }}
   labels:
-    app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: gitops-galaxy
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
 spec:
-  replicas: 2
-  revisionHistoryLimit: 5
+  # Always rendered, also with the HPA on: it is the starting size. The HPA
+  # then changes the live value, and ArgoCD ignores that one field
+  # (ignoreDifferences on /spec/replicas), so ArgoCD and the HPA never fight.
+  replicas: {{ .Values.frontend.replicaCount }}
+  revisionHistoryLimit: {{ .Values.revisionHistoryLimit }}
+  progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: frontend
-  # One new pod at a time, never fewer than 2 ready pods during an update.
+      {{- include "gitops-galaxy.selectorLabels" $ctx | nindent 6 }}
+  # One new pod at a time, never fewer ready pods than replicas during an update.
   strategy:
     type: RollingUpdate
     rollingUpdate:
-      maxSurge: 1
-      maxUnavailable: 0
+      {{- toYaml .Values.rollingUpdate | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: frontend
-        app.kubernetes.io/part-of: gitops-galaxy
+        {{- include "gitops-galaxy.labels" $ctx | nindent 8 }}
+      annotations:
+        # Changes whenever the ConfigMap content changes -> new pods that read
+        # the new environment variables.
+        checksum/config: {{ include (print $.Template.BasePath "/frontend-configmap.yaml") . | sha256sum }}
     spec:
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ .Values.automountServiceAccountToken }}
       securityContext:
-        runAsNonRoot: true
-        runAsUser: 10001
-        runAsGroup: 10001
-        seccompProfile:
-          type: RuntimeDefault
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: frontend
-          image: zeek14/galaxy-frontend:initial
-          imagePullPolicy: IfNotPresent
+          image: {{ include "gitops-galaxy.image" $ctx | quote }}
+          imagePullPolicy: {{ .Values.imagePullPolicy }}
           ports:
             - name: http
-              containerPort: 8080
-          # Every key in the ConfigMap becomes an environment variable (BACKEND_URL)
+              containerPort: {{ .Values.frontend.containerPort }}
+          # Every key in the ConfigMap becomes an environment variable (BACKEND_URL, ...)
           envFrom:
             - configMapRef:
-                name: frontend-config
+                name: {{ include "gitops-galaxy.componentName" $ctx }}
+          env:
+            {{- include "gitops-galaxy.env" $ctx | nindent 12 }}
           resources:
-            requests:
-              cpu: 100m              # the HPA measures CPU as a % of THIS value
-              memory: 128Mi
-            limits:
-              cpu: 500m
-              memory: 256Mi
+            {{- toYaml .Values.frontend.resources | nindent 12 }}
           securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          # /health, not "/": if the backend is down, the frontend stays ready
-          # and shows its "Backend unreachable" page instead of disappearing.
+            {{- toYaml .Values.securityContext | nindent 12 }}
           startupProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 2
-            failureThreshold: 30
+            {{- toYaml .Values.frontend.startupProbe | nindent 12 }}
           readinessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 5
-            failureThreshold: 3
+            {{- toYaml .Values.frontend.readinessProbe | nindent 12 }}
           livenessProbe:
-            httpGet:
-              path: /health
-              port: http
-            periodSeconds: 10
-            timeoutSeconds: 2
-            failureThreshold: 3
+            {{- toYaml .Values.frontend.livenessProbe | nindent 12 }}
           volumeMounts:
             - name: tmp
               mountPath: /tmp
       volumes:
         - name: tmp
           emptyDir:
-            sizeLimit: 64Mi
+            sizeLimit: {{ .Values.tmpVolume.sizeLimit }}

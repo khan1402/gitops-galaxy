@@ -1,0 +1,24 @@
+# ci/resources-values.yaml - example: change the resource limits.
+#
+# Used by "helm lint" / "helm template" (scripts/validate.sh) and by the review
+# demo scripts/demo/helm-values-demo.sh (WSL laptop, namespace helm-demo).
+#
+# Requests stay the same (the namespace quota plans with them); only the
+# limits change. Both stay below the LimitRange maximum of the app namespaces
+# (1 CPU / 512Mi per container, manifests/namespaces/quotas.yaml).
+backend:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 750m           # default 500m
+      memory: 384Mi       # default 256Mi
+frontend:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 600m           # default 500m
+      memory: 320Mi       # default 256Mi

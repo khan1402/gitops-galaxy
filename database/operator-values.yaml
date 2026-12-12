@@ -1,0 +1,44 @@
+# operator-values.yaml - values for the CloudNativePG OPERATOR Helm chart.
+#
+# Chart:     cloudnative-pg 0.30.0 (operator CloudNativePG 1.31.0)
+# Repo:      https://cloudnative-pg.github.io/charts
+# Namespace: database
+#
+# Deployed by the ArgoCD Application "cnpg-operator" (argocd/apps/), which
+# combines the chart from the CNPG repo with this file from Git. To render it
+# by hand (WSL laptop, offline check only):
+#   helm template cnpg-operator cloudnative-pg --repo https://cloudnative-pg.github.io/charts \
+#     --version 0.30.0 -n database -f database/operator-values.yaml
+#
+# The operator is a controller: it watches "Cluster" objects (a custom resource
+# it adds to Kubernetes) and creates and runs the PostgreSQL pods, volumes,
+# Services and Secrets for them (cluster-values.yaml describes the cluster).
+#
+# Only the values that differ from the chart defaults are set here.
+
+# The chart installs the operator's CRDs (Cluster, Database, Backup, Pooler, ...).
+# Without them Kubernetes would not know the "Cluster" kind.
+crds:
+  create: true
+
+config:
+  # Least privilege: the operator watches ONLY its own namespace ("database"),
+  # with a namespaced Role, instead of every namespace in the cluster with a
+  # ClusterRole. One namespace holds the only PostgreSQL cluster of the project.
+  clusterWide: false
+
+# Small: one operator managing one PostgreSQL instance. Requests count against
+# the "database" ResourceQuota (manifests/namespaces/quotas.yaml).
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+# No Prometheus in this project: no PodMonitor, no Grafana dashboard.
+monitoring:
+  podMonitorEnabled: false
+  grafanaDashboard:
+    create: false

@@ -1,0 +1,22 @@
+{{- $fe := dict "root" $ "component" "frontend" -}}
+{{- $be := dict "root" $ "component" "backend" -}}
+gitops-galaxy {{ .Chart.Version }} - release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}" (environment: {{ .Values.environment }})
+
+Images:
+  backend   {{ include "gitops-galaxy.image" $be }}  ({{ .Values.backend.replicaCount }} replica(s))
+  frontend  {{ include "gitops-galaxy.image" $fe }}  ({{ .Values.frontend.replicaCount }} replica(s){{ if .Values.frontend.autoscaling.enabled }}, HPA {{ .Values.frontend.autoscaling.minReplicas }}-{{ .Values.frontend.autoscaling.maxReplicas }}{{ end }})
+
+{{- if .Values.ingress.enabled }}
+
+Open the app:
+  http://{{ .Values.ingress.host }}{{ .Values.ingress.path }}
+{{- else }}
+
+No Ingress (ingress.enabled=false). Open the app with a port-forward:
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "gitops-galaxy.componentName" $fe }} 8080:{{ .Values.frontend.service.port }}
+  then http://localhost:8080/
+{{- end }}
+
+Check it:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }} -L app.kubernetes.io/version
+  helm test {{ .Release.Name }} -n {{ .Release.Namespace }} --logs

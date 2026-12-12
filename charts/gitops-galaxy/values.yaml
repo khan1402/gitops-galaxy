@@ -1,0 +1,251 @@
+# values.yaml - DEFAULT settings of the gitops-galaxy chart.
+#
+# Every value the templates use is listed and explained here. An environment
+# changes only what differs, in its own file, given AFTER this one:
+#   values-dev.yaml   - app-dev (ArgoCD Application "app-dev")
+#   ci/*.yaml         - examples for helm lint/template and the review demos
+#
+# Try it offline (WSL laptop):
+#   helm template gitops-galaxy charts/gitops-galaxy -f charts/gitops-galaxy/values-dev.yaml
+#
+# Resource names: <release>-gitops-galaxy-<component>, or <release>-<component>
+# when the release name already contains "gitops-galaxy". With the release name
+# "gitops-galaxy" (used everywhere in this project) the objects are called
+# gitops-galaxy-backend and gitops-galaxy-frontend.
+
+# -- Replace the chart name ("gitops-galaxy") in resource names and labels.
+nameOverride: ""
+# -- Replace the whole name prefix of every resource.
+fullnameOverride: ""
+
+# -- Name of the environment, given to both containers as the environment
+# variable APP_ENVIRONMENT. The app does not read it; it shows (kubectl exec
+# ... printenv) which values file a pod was deployed with.
+environment: default
+
+# ---------------------------------------------------------------------------
+# Settings shared by both components (backend and frontend)
+# ---------------------------------------------------------------------------
+
+# -- When the node downloads an image: IfNotPresent = only if it is not on
+# the node yet. Safe because the tags are fixed versions (X.Y.Z), never "latest".
+imagePullPolicy: IfNotPresent
+
+# -- Old ReplicaSets kept per Deployment ("kubectl rollout undo" can go back to them).
+revisionHistoryLimit: 5
+
+# -- Seconds a rollout may go without progress before the Deployment is marked
+# failed (condition Progressing=False, reason ProgressDeadlineExceeded).
+# Short on purpose: a broken version shows as failed in ArgoCD within about 60 s.
+progressDeadlineSeconds: 60
+
+# -- Zero-downtime rolling update: start ONE new pod first (maxSurge 1) and
+# remove an old pod only when the new one is ready (maxUnavailable 0).
+rollingUpdate:
+  maxSurge: 1
+  maxUnavailable: 0
+
+# -- The app never calls the Kubernetes API, so pods get no API token.
+automountServiceAccountToken: false
+
+# -- Pod-level security (both components). Matches the user created in the
+# Dockerfiles (UID/GID 10001). The app namespaces enforce Pod Security "restricted".
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault          # blocks unusual Linux system calls
+
+# -- Container-level security (both components): no privilege escalation,
+# read-only filesystem, no Linux capabilities.
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+
+# -- /tmp is the only writable folder (the rest of the filesystem is read-only).
+tmpVolume:
+  sizeLimit: 64Mi
+
+# ---------------------------------------------------------------------------
+# Backend - FastAPI, serves /api/metrics, /health, /metrics on port 3000
+# ---------------------------------------------------------------------------
+backend:
+  image:
+    # -- Image repository on Docker Hub.
+    repository: zeek14/galaxy-backend
+    # -- Image tag (X.Y.Z). Empty = the chart's appVersion. ArgoCD Image
+    # Updater changes this value in the environment's values file.
+    tag: ""
+
+  # -- Number of backend pods.
+  replicaCount: 1
+
+  # -- Port the app listens on inside the container (set in the Dockerfile CMD).
+  containerPort: 3000
+
+  service:
+    # -- ClusterIP = reachable only inside the cluster; only the frontend calls the backend.
+    type: ClusterIP
+    # -- Port of the backend Service.
+    port: 3000
+
+  # -- requests = reserved on the node (scheduler, quota);
+  # limits = hard maximum (over the memory limit the container is OOM-killed).
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  # -- Extra environment variables for the backend container (NAME: value).
+  env: {}
+
+  # -- startupProbe: give the app up to 60 s (30 x 2 s) to boot before the other probes start.
+  startupProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 2
+    failureThreshold: 30
+  # -- readinessProbe: the pod gets traffic only while /health answers.
+  readinessProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 5
+    failureThreshold: 3
+  # -- livenessProbe: restart the container when /health stops answering.
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+
+# ---------------------------------------------------------------------------
+# Frontend - FastAPI + Jinja2 web page on port 8080, calls the backend
+# ---------------------------------------------------------------------------
+frontend:
+  image:
+    # -- Image repository on Docker Hub.
+    repository: zeek14/galaxy-frontend
+    # -- Image tag (X.Y.Z). Empty = the chart's appVersion.
+    tag: ""
+
+  # -- Number of frontend pods. With autoscaling on, the HPA changes the live
+  # value between minReplicas and maxReplicas; ArgoCD is told to ignore that
+  # difference (ignoreDifferences on /spec/replicas in the app Application).
+  replicaCount: 2
+
+  # -- Port the app listens on (8080: a non-root user cannot open ports below 1024).
+  containerPort: 8080
+
+  service:
+    # -- ClusterIP: outside traffic arrives through the Ingress.
+    type: ClusterIP
+    # -- Port of the frontend Service (80 -> 8080 in the pod).
+    port: 80
+
+  # -- Resources. The HPA measures CPU use as a percentage of requests.cpu.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  # -- Data of the frontend ConfigMap. Every key becomes an environment variable.
+  # BACKEND_URL is added automatically (the backend Service in the same
+  # namespace) unless it is set here.
+  config: {}
+
+  # -- Extra environment variables for the frontend container (NAME: value).
+  env: {}
+
+  # -- Probes use /health, not "/": if the backend is down, the frontend stays
+  # ready and shows its "Backend unreachable" page instead of disappearing.
+  startupProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 2
+    failureThreshold: 30
+  readinessProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 5
+    failureThreshold: 3
+  livenessProbe:
+    httpGet:
+      path: /health
+      port: http
+    periodSeconds: 10
+    timeoutSeconds: 2
+    failureThreshold: 3
+
+  # -- HorizontalPodAutoscaler for the frontend (needs metrics-server).
+  autoscaling:
+    # -- Create the HPA.
+    enabled: true
+    # -- Never fewer pods than this.
+    minReplicas: 2
+    # -- Never more pods than this (the namespace quota allows up to 5).
+    maxReplicas: 5
+    # -- Add pods when the average CPU use is above this % of requests.cpu.
+    targetCPUUtilizationPercentage: 50
+    # -- Wait this long before removing pods (Kubernetes default 300 s).
+    scaleDownStabilizationSeconds: 60
+
+# ---------------------------------------------------------------------------
+# Ingress - outside access to the frontend through ingress-nginx
+# ---------------------------------------------------------------------------
+ingress:
+  # -- Create the Ingress.
+  enabled: false
+  # -- IngressClass of the controller (Minikube "ingress" addon = nginx).
+  className: nginx
+  # -- Host name, required when enabled, e.g. app-dev.192.168.0.122.nip.io
+  # (nip.io resolves it to 192.168.0.122, no hosts file needed).
+  host: ""
+  # -- URL path sent to the frontend.
+  path: /
+  # -- How the path is matched (Prefix = this path and everything below it).
+  pathType: Prefix
+  # -- Extra annotations for the Ingress controller.
+  annotations: {}
+
+# ---------------------------------------------------------------------------
+# Helper pods: the lifecycle hook and the helm test (busybox: sh + wget)
+# ---------------------------------------------------------------------------
+helperImage:
+  # -- Small image with a shell and wget, used by the hook Job and the test pod.
+  repository: busybox
+  # -- Pinned tag.
+  tag: "1.38.0"
+
+# -- Resources of the hook Job and the test pod (counted in the namespace quota).
+helperResources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 200m
+    memory: 128Mi
+
+# -- Lifecycle hook (post-install, post-upgrade): after every install/upgrade,
+# check end to end that the frontend serves the page AND reaches the backend,
+# both on the deployed versions. A failing check marks the Helm release (or
+# the ArgoCD sync, where it runs as a PostSync hook) as failed.
+releaseCheck:
+  # -- Create the hook Job.
+  enabled: true
+  # -- Total seconds the check may take before it gives up (activeDeadlineSeconds).
+  timeoutSeconds: 60

@@ -1,0 +1,60 @@
+{{- /*
+tests/test-health.yaml - the chart's test, run by "helm test <release>".
+
+A Helm test is a pod with the annotation helm.sh/hook: test. Helm creates it
+only when "helm test" runs (never during install or upgrade) and reports the
+test as passed when the pod exits 0. This test calls /health on the backend
+Service and on the frontend Service and checks the answer {"status":"ok"}.
+
+ArgoCD never runs this pod: it ignores "test" hooks (it maps only pre/post
+install and upgrade hooks to its sync phases, see docs/build-log.md, Group 1).
+Demo: scripts/demo/helm-test.sh. Values: helperImage, helperResources.
+*/ -}}
+{{- $fe := dict "root" $ "component" "frontend" }}
+{{- $be := dict "root" $ "component" "backend" }}
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ include "gitops-galaxy.fullname" . }}-test-health
+  labels:
+    {{- include "gitops-galaxy.helperLabels" (dict "root" $ "component" "test") | nindent 4 }}
+  annotations:
+    "helm.sh/hook": test
+    # Remove the previous test pod before a new run, and a passed one right
+    # after; a failed pod stays so its log can be read.
+    "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    runAsGroup: 65534
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: test-health
+      image: "{{ .Values.helperImage.repository }}:{{ .Values.helperImage.tag }}"
+      imagePullPolicy: {{ .Values.imagePullPolicy }}
+      env:
+        - name: BACKEND_HEALTH
+          value: "http://{{ include "gitops-galaxy.componentName" $be }}:{{ .Values.backend.service.port }}/health"
+        - name: FRONTEND_HEALTH
+          value: "http://{{ include "gitops-galaxy.componentName" $fe }}:{{ .Values.frontend.service.port }}/health"
+      command: ["/bin/sh", "-c"]
+      args:
+        - |
+          failed=0
+          for url in "${BACKEND_HEALTH}" "${FRONTEND_HEALTH}"; do
+            if body="$(wget -q -O - -T 5 "${url}" 2>&1)" && echo "${body}" | grep -q '"status":"ok"'; then
+              echo "PASS  ${url} -> ${body}"
+            else
+              echo "FAIL  ${url} -> ${body}"
+              failed=1
+            fi
+          done
+          exit "${failed}"
+      resources:
+        {{- toYaml .Values.helperResources | nindent 8 }}
+      securityContext:
+        {{- toYaml .Values.securityContext | nindent 8 }}

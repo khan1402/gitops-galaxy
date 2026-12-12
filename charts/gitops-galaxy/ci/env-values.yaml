@@ -1,0 +1,17 @@
+# ci/env-values.yaml - example: change environment variables.
+#
+# Used by "helm lint" / "helm template" (scripts/validate.sh) and by the review
+# demo scripts/demo/helm-values-demo.sh (WSL laptop, namespace helm-demo).
+#
+# Three ways the chart sets environment variables, one example each:
+#   environment     -> APP_ENVIRONMENT in both containers
+#   frontend.config -> a key in the frontend ConfigMap (loaded with envFrom);
+#                      the ConfigMap checksum annotation rolls out new pods
+#   backend.env     -> a plain variable in the backend container
+environment: helm-demo-changed
+frontend:
+  config:
+    DEMO_GREETING: "hello from ci/env-values.yaml"
+backend:
+  env:
+    DEMO_LOG_LABEL: "changed-by-helm"

@@ -1,18 +1,22 @@
-# configmap.yaml - non-secret settings for the frontend.
-#
-# The image stays the same everywhere; only this file changes per environment.
-# The Deployment loads every key below as an environment variable.
-#
-# NOTE: pods read these values when they START. After changing this file:
-#   kubectl rollout restart deployment/frontend -n app
+{{- /*
+frontend-configmap.yaml - non-secret settings for the frontend.
+
+The image stays the same in every environment; only these values change per
+environment. The frontend Deployment loads every key as an environment
+variable. Pods read environment variables only when they START, so the
+Deployment carries a checksum of this ConfigMap: a changed value changes the
+checksum, and that rolls out new pods automatically.
+Values: frontend.config (BACKEND_URL is filled in unless set there).
+*/ -}}
+{{- $ctx := dict "root" $ "component" "frontend" }}
+{{- $data := merge (dict) .Values.frontend.config (dict "BACKEND_URL" (include "gitops-galaxy.backendURL" .)) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: frontend-config
-  namespace: app
+  name: {{ include "gitops-galaxy.componentName" $ctx }}
   labels:
-    app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: gitops-galaxy
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
 data:
-  # The backend Service's name. Short form works because both are in "app".
-  BACKEND_URL: "http://backend:3000"
+  {{- range $key, $value := $data }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}

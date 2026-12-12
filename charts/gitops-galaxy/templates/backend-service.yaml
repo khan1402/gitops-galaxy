@@ -1,24 +1,24 @@
-# service.yaml - a stable name and IP for the backend pods.
-#
-# Pods get a new IP every time they restart. The Service gives them one fixed
-# name: other pods call http://backend:3000 (same namespace) or
-# http://backend.app.svc.cluster.local:3000 (from anywhere in the cluster).
-#
-# ClusterIP = reachable ONLY inside the cluster. The backend is never exposed
-# to the outside world; only the frontend calls it.
+{{- /*
+backend-service.yaml - a stable name and IP for the backend pods.
+
+Pods get a new IP every time they restart. The Service gives them one fixed
+name: the frontend calls http://<release>-backend:3000 (same namespace).
+ClusterIP = reachable ONLY inside the cluster; the backend is never exposed
+to the outside world. Values: backend.service.*
+*/ -}}
+{{- $ctx := dict "root" $ "component" "backend" }}
 apiVersion: v1
 kind: Service
 metadata:
-  name: backend
-  namespace: app
+  name: {{ include "gitops-galaxy.componentName" $ctx }}
   labels:
-    app.kubernetes.io/name: backend
-    app.kubernetes.io/part-of: gitops-galaxy
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
 spec:
-  type: ClusterIP
+  type: {{ .Values.backend.service.type }}
+  # Sends traffic to the ready pods with these labels.
   selector:
-    app.kubernetes.io/name: backend   # sends traffic to pods with this label
+    {{- include "gitops-galaxy.selectorLabels" $ctx | nindent 4 }}
   ports:
     - name: http
-      port: 3000
-      targetPort: http                 # the container port named "http"
+      port: {{ .Values.backend.service.port }}
+      targetPort: http              # the container port named "http"
