@@ -1,0 +1,49 @@
+# cluster-base.yaml - ArgoCD Application "cluster-base": the cluster's base layer.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Deploys from this repo:
+#   manifests/namespaces/  Namespaces + ResourceQuotas + LimitRanges
+#   manifests/storage/     PersistentVolume + StorageClass for Jenkins
+#   manifests/ingress/     Ingresses of Jenkins and the ArgoCD UI
+# scripts/deploy-all.sh applies the namespaces and quotas once with kubectl
+# first (secrets need the namespaces); this Application then adopts them.
+#
+# Safety: the Namespaces, the PV and the StorageClass carry
+#   argocd.argoproj.io/sync-options: Prune=false,Delete=false
+# so neither pruning nor deleting this Application can ever delete them.
+# Secrets are never in Git, so they are never pruned.
+#
+# No resources finalizer in any Application of this project: deleting an
+# Application object then only stops ArgoCD from managing its resources -
+# nothing running is deleted by accident.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cluster-base
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "0"     # first: everything else needs the namespaces
+spec:
+  project: cluster-base
+  source:
+    repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+    targetRevision: main
+    path: manifests
+    directory:
+      recurse: true
+      include: "{namespaces/*.yaml,storage/*.yaml,ingress/*.yaml}"
+  destination:
+    server: https://kubernetes.default.svc
+    # Only the default for objects WITHOUT a namespace. Every namespaced file
+    # in these folders sets its own namespace (checked by scripts/validate.sh),
+    # so this is never used; cicd is a harmless choice (not argocd).
+    namespace: cicd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

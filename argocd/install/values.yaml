@@ -1,0 +1,176 @@
+# values.yaml - values for the official argo-cd Helm chart (ArgoCD bootstrap).
+#
+# Chart:     argo-cd 10.20.9 (ArgoCD v3.6.6)
+# Repo:      https://argoproj.github.io/argo-helm
+# Namespace: argocd
+#
+# Installed by scripts/install-argocd.sh (WSL laptop, plain helm CLI). ArgoCD
+# does NOT manage its own installation in this project (reasons in that
+# script's header).
+#
+# What ArgoCD is made of (one pod each):
+#   argocd-server                     API + web UI (also used by the argocd CLI)
+#   argocd-repo-server                clones Git / pulls Helm charts and renders
+#                                     the manifests (helm template, plain YAML)
+#   argocd-application-controller     compares rendered (desired) and live state,
+#                                     syncs, self-heals; a StatefulSet
+#   argocd-applicationset-controller  generates Applications from templates
+#                                     (on now, used for staging/prod later)
+#   argocd-redis                      cache for the other components
+#
+# --- Kubernetes RBAC vs ArgoCD RBAC -------------------------------------------
+# Two separate permission systems:
+#   Kubernetes RBAC (Roles/ClusterRoles, checked by the Kubernetes API server):
+#     what ArgoCD's own PODS may do in the cluster. The chart gives the
+#     application controller a ClusterRole that can manage any resource,
+#     because it must create whatever the Applications contain. What an
+#     Application MAY deploy is then limited by its AppProject
+#     (argocd/projects/: allowed Git repos, namespaces and resource kinds).
+#     manifests/cicd/rbac.yaml is Kubernetes RBAC for Jenkins.
+#   ArgoCD RBAC (argocd-rbac-cm, set below under configs.rbac, checked by
+#     argocd-server): what PEOPLE and API tokens may do through the ArgoCD
+#     UI / CLI / API - which applications they see, sync, delete.
+# This file configures ArgoCD RBAC (configs.rbac) and, through the chart, the
+# Kubernetes RBAC of ArgoCD's own components.
+
+global:
+  # Host name of the UI. The Ingress itself is in manifests/ingress/ingress.yaml.
+  domain: argocd.192.168.0.122.nip.io
+  # The chart creates 4 NetworkPolicies by default. Off, for the same reason
+  # the project has no NetworkPolicies at all: Minikube's default network
+  # plugin does not enforce them, so they would only look like protection.
+  networkPolicy:
+    create: false
+
+configs:
+  # --- argocd-cm: general settings ---------------------------------------------
+  cm:
+    # Public URL of the UI (http: see server.insecure below).
+    url: http://argocd.192.168.0.122.nip.io
+
+    # How often ArgoCD checks Git for new commits. Default 120 s + up to 60 s
+    # jitter; 30 s + at most 5 s makes the demos fast. (Drift in the CLUSTER
+    # is noticed at once anyway: the controller watches the live objects.)
+    timeout.reconciliation: 30s
+    timeout.reconciliation.jitter: 5s
+
+    # Local admin user: kept ONLY for the first setup (initial password in the
+    # Secret argocd-initial-admin-secret). Once the other accounts work, it
+    # can be switched off here ("false") and the initial Secret deleted:
+    #   kubectl -n argocd delete secret argocd-initial-admin-secret
+    # Admin then cannot log in any more; emergency access stays possible
+    # through kubectl (cluster-admin) - e.g. turning it on again.
+    admin.enabled: true
+
+    # Local user "developer": may log in to the UI/CLI ("login"), but gets no
+    # API key. Its permissions are in configs.rbac below; its password is set
+    # by scripts/create-secrets.sh (bcrypt hash in argocd-secret).
+    accounts.developer: login
+
+    # No "exec" terminal into pods from the UI.
+    exec.enabled: false
+
+    # Health of child Applications (app-of-apps). ArgoCD v1.8 removed the
+    # built-in health check for Application objects; without it the root app
+    # cannot wait for one child to be Healthy before the next sync wave
+    # (e.g. the CNPG operator before the database). Lua from the ArgoCD docs
+    # (operator-manual/health.md, "Argocd App").
+    resource.customizations.health.argoproj.io_Application: |
+      hs = {}
+      hs.status = "Progressing"
+      hs.message = ""
+      if obj.status ~= nil then
+        if obj.status.health ~= nil then
+          hs.status = obj.status.health.status
+          if obj.status.health.message ~= nil then
+            hs.message = obj.status.health.message
+          end
+        end
+      end
+      return hs
+
+  # --- argocd-cmd-params-cm: component flags ------------------------------------
+  params:
+    # TLS choice: argocd-server serves plain HTTP ("insecure"), behind the
+    # ingress-nginx Ingress, which is plain HTTP too - the same as Jenkins.
+    # Reasons: everything is reachable only on the home network
+    # (192.168.0.x), there is no trusted certificate for *.nip.io, and a
+    # self-signed certificate would only add browser warnings and
+    # "--insecure" flags. The argocd CLI then needs "--grpc-web --plaintext"
+    # (gRPC through an HTTP Ingress). In production: TLS at the Ingress with
+    # a real certificate (e.g. cert-manager), and server.insecure stays true.
+    server.insecure: true
+    # Self-heal retries back off 2 s, 6 s, 18 s, ... (factor 3). Capped at 30 s
+    # instead of 300 s, so a repeated drift demo is still corrected quickly.
+    controller.self.heal.backoff.cap.seconds: "30"
+
+  # --- argocd-rbac-cm: ArgoCD RBAC (least privilege) ----------------------------
+  rbac:
+    # Default role for every logged-in user that matches no rule below:
+    # empty = NO access at all (they can log in but see nothing).
+    policy.default: ""
+    # Rules: p, <subject>, <resource>, <action>, <project>/<object>, allow|deny
+    #        g, <user>, <role>   (gives a role to a user)
+    # Built in and not listed here: user "admin" has role:admin (everything).
+    # More users ("ci" for Jenkins, "image-updater") come in Prompt 2.
+    policy.csv: |
+      # developer: read-only on the gitops-galaxy project's applications -
+      # see them, their resources and pod logs. No sync, no delete, no edit,
+      # nothing in other projects (platform, cicd, ...).
+      p, role:gitops-galaxy-readonly, applications, get, gitops-galaxy/*, allow
+      p, role:gitops-galaxy-readonly, logs, get, gitops-galaxy/*, allow
+      p, role:gitops-galaxy-readonly, projects, get, gitops-galaxy, allow
+      g, developer, role:gitops-galaxy-readonly
+    # Policies match with glob patterns (e.g. gitops-galaxy/*).
+    policy.matchMode: glob
+
+  secret:
+    # The chart creates argocd-secret WITHOUT a data block (no webhook secrets
+    # are set here), so a "helm upgrade" never wipes what others add to it:
+    # the server signing key (written by argocd-server at first start) and
+    # the developer password hash (added by scripts/create-secrets.sh).
+    createSecret: true
+
+# --- Components and their resources (small: one node, a few apps) --------------
+# Requests count against the "argocd" ResourceQuota (argocd/install/namespace.yaml).
+controller:
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+repoServer:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { cpu: "1", memory: 1Gi }
+
+server:
+  # The Ingress is managed by ArgoCD itself (Application "cluster-base",
+  # manifests/ingress/ingress.yaml), not by this chart.
+  ingress:
+    enabled: false
+  resources:
+    requests: { cpu: 50m, memory: 128Mi }
+    limits: { cpu: 500m, memory: 256Mi }
+
+applicationSet:
+  # Kept on: generates the staging/prod Applications later (Prompt 3).
+  replicas: 1
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 200m, memory: 256Mi }
+
+redis:
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 200m, memory: 128Mi }
+
+redisSecretInit:
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { cpu: 200m, memory: 128Mi }
+
+# Off: no SSO (Dex) and no notifications (Slack messages come from Jenkins).
+dex:
+  enabled: false
+notifications:
+  enabled: false

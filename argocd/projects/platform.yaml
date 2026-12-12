@@ -1,0 +1,66 @@
+# platform.yaml - AppProject "platform": the database layer.
+#
+# Applied by the root Application (argocd/root-app.yaml), sync-wave -1, so it
+# exists before the Applications that use it.
+# Used by the Applications "cnpg-operator" and "database" (argocd/apps/).
+#
+# An AppProject is ArgoCD's fence around a group of Applications:
+#   sourceRepos                 where their manifests/charts may come from
+#   destinations                which cluster + namespaces they may deploy to
+#   clusterResourceWhitelist    which CLUSTER-wide kinds they may create
+#   namespaceResourceWhitelist  which kinds they may create inside a namespace
+# Anything outside the fence makes the sync fail with "not permitted".
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: platform
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: CloudNativePG operator and the PostgreSQL cluster (namespace database)
+  sourceRepos:
+    # This repo: the values files and the database test Job.
+    - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+    # Official CloudNativePG Helm repository: operator + cluster charts.
+    - https://cloudnative-pg.github.io/charts
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: database
+  # Only the cluster-wide kinds the operator chart really contains
+  # (checked with "helm template" of cloudnative-pg 0.30.0):
+  clusterResourceWhitelist:
+    - group: apiextensions.k8s.io
+      kind: CustomResourceDefinition       # Cluster, Database, Backup, ... types
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole                    # the operator reads/watches its CRDs
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration   # defaults filled into Cluster objects
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration # wrong Cluster objects are rejected
+  # Namespaced kinds of both charts + database/test-job.yaml. Pods, PVCs,
+  # Secrets and Services of the PostgreSQL instance are created by the
+  # OPERATOR, not by ArgoCD, so they do not need to be listed.
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: ServiceAccount
+    - group: ""
+      kind: ConfigMap
+    - group: ""
+      kind: Service
+    - group: apps
+      kind: Deployment
+    - group: rbac.authorization.k8s.io
+      kind: Role
+    - group: rbac.authorization.k8s.io
+      kind: RoleBinding
+    - group: postgresql.cnpg.io
+      kind: Cluster
+    - group: postgresql.cnpg.io
+      kind: Database
+    - group: batch
+      kind: Job                            # galaxy-db-test (PostSync hook)

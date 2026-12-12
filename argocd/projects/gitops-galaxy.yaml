@@ -1,0 +1,42 @@
+# gitops-galaxy.yaml - AppProject "gitops-galaxy": the application itself.
+#
+# Applied by the root Application (argocd/root-app.yaml), sync-wave -1.
+# Used by the Applications app-dev (now) and app-staging / app-prod (later).
+# The ArgoCD user "developer" gets read-only access to exactly this project
+# (argocd/install/values.yaml, configs.rbac).
+#
+# Fence (review requirement: least privilege per project):
+#   source       ONLY this project's Gitea repository (the Helm chart in
+#                charts/gitops-galaxy) - no other repo or chart registry
+#   destinations ONLY app-dev, app-staging, app-prod on this cluster
+#   cluster-wide NOTHING - an app release can never create a Namespace,
+#                ClusterRole, CRD or volume
+#   namespaced   only the kinds the chart renders (checked with helm template)
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: gitops-galaxy
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: GitOps Galaxy app (frontend + backend) in dev, staging and prod
+  sourceRepos:
+    - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: app-dev }
+    - { server: https://kubernetes.default.svc, namespace: app-staging }
+    - { server: https://kubernetes.default.svc, namespace: app-prod }
+  # Empty list = no cluster-scoped resource is allowed at all.
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Service }
+    - { group: apps, kind: Deployment }
+    - { group: autoscaling, kind: HorizontalPodAutoscaler }
+    - { group: networking.k8s.io, kind: Ingress }
+    - { group: batch, kind: Job }    # release-check (Helm post-upgrade hook = ArgoCD PostSync)
+  # Not listed: Pod. The chart's "helm test" Pod is a Helm hook of type
+  # "test"; ArgoCD never applies test hooks (no sync phase), so it is not needed.

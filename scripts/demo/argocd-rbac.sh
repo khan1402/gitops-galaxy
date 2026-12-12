@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# argocd-rbac.sh - review demo: ArgoCD RBAC - who may do what (least privilege).
+#
+# Runs on the WSL laptop, with the argocd CLI and kubectl connected to the cluster:
+#   bash scripts/demo/argocd-rbac.sh
+# Offline (no cluster), against a policy file - used by scripts/validate.sh:
+#   bash scripts/demo/argocd-rbac.sh --policy-file <rendered argocd-rbac-cm.yaml>
+#
+# Reads the live policy (ConfigMap argocd-rbac-cm, from argocd/install/values.yaml)
+# and asks ArgoCD's own policy engine, for each user and action, "allowed?":
+#   argocd admin settings rbac can <user> <action> <resource> <project>/<app>
+# No login and no change in the cluster: the answers come from the same code
+# argocd-server uses to allow or deny a request.
+#
+# Users:
+#   admin      built-in, role:admin - everything (only for setup)
+#   developer  role:gitops-galaxy-readonly - read-only on the gitops-galaxy project
+#   guest      any user without a rule - policy.default is empty, so: nothing
+# Finishes in a few seconds.
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+need argocd
+
+if [[ "${1:-}" == "--policy-file" ]]; then
+  [[ -f "${2:-}" ]] || { echo "ERROR: policy file '${2:-}' not found"; exit 1; }
+  SOURCE=(--policy-file "$2")
+  echo "Policy from file: $2"
+else
+  need kubectl jq
+  SOURCE=(--namespace argocd)
+  step "The configuration (live, namespace argocd)"
+  echo "Local accounts (argocd-cm):"
+  kubectl get configmap argocd-cm -n argocd -o json \
+    | jq -r '.data | to_entries[] | select(.key | test("^accounts\\.|^admin\\.enabled$")) | "  \(.key): \(.value)"'
+  echo "Policy (argocd-rbac-cm):"
+  kubectl get configmap argocd-rbac-cm -n argocd -o json \
+    | jq -r '"  policy.default: \"\(.data["policy.default"] // "")\"", (.data["policy.csv"] // "" | split("\n")[] | select(length > 0) | "  \(.)")'
+fi
+
+# can <expected yes|no> <user> <action> <resource> <object>
+can() {
+  local want="$1" user="$2" action="$3" resource="$4" object="$5" out got label desc
+  # The command prints "Yes" or "No". Anything else (no cluster connection,
+  # unknown resource name, ...) is an ERROR - never counted as "denied".
+  out="$(argocd admin settings rbac can "$user" "$action" "$resource" "$object" "${SOURCE[@]}" 2>&1 || true)"
+  case "$(tail -n 1 <<<"$out")" in
+    Yes) got=yes; label=ALLOWED ;;
+    No)  got=no;  label=DENIED ;;
+    *)   got=error; label="ERROR: $out" ;;
+  esac
+  desc="$(printf '%-9s %-7s %-12s %-28s -> %s' "$user" "$action" "$resource" "$object" "$label")"
+  if [[ "$got" == "$want" ]]; then check 0 "$desc"; else check 1 "$desc (expected $want)"; fi
+}
+
+step "developer: read-only on project gitops-galaxy"
+can yes developer get      applications gitops-galaxy/app-dev
+can yes developer get      logs         gitops-galaxy/app-dev
+can yes developer get      projects     gitops-galaxy
+can no  developer sync     applications gitops-galaxy/app-dev
+can no  developer update   applications gitops-galaxy/app-dev
+can no  developer delete   applications gitops-galaxy/app-dev
+can no  developer create   applications gitops-galaxy/new-app
+can no  developer create   exec         gitops-galaxy/app-dev
+can no  developer update   projects     gitops-galaxy
+
+step "developer: nothing outside project gitops-galaxy"
+can no  developer get      applications platform/database
+can no  developer get      applications cicd/jenkins
+can no  developer get      applications bootstrap/root
+can no  developer get      clusters     https://kubernetes.default.svc
+can no  developer get      repositories https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+
+step "admin: everything (built-in role:admin, kept for setup only)"
+can yes admin     sync     applications platform/database
+can yes admin     delete   applications gitops-galaxy/app-dev
+can yes admin     update   projects     gitops-galaxy
+
+step "guest (no rule): policy.default is empty -> no access"
+can no  guest     get      applications gitops-galaxy/app-dev
+can no  guest     get      projects     gitops-galaxy
+
+finish

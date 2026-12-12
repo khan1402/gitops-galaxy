@@ -1,0 +1,58 @@
+# namespace.yaml - the "argocd" namespace with its ResourceQuota and LimitRange.
+#
+# Applied by scripts/install-argocd.sh (WSL laptop, kubectl apply) BEFORE the
+# argo-cd Helm chart is installed into it.
+#
+# Not part of manifests/namespaces/ on purpose: those files are managed by the
+# ArgoCD Application "cluster-base". ArgoCD must never manage the namespace it
+# runs in - a bad sync, a prune or a deleted Application could otherwise
+# delete ArgoCD itself, and then nothing is left to repair it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+    # Every ArgoCD container runs as non-root with no extra rights (checked
+    # with "helm template" for chart argo-cd 10.20.9), so the strictest
+    # Pod Security level works here too.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+---
+# Requests of the chart (argocd/install/values.yaml):
+#   controller 250m/512Mi, repo-server 100m/256Mi, server 50m/128Mi,
+#   applicationset 50m/64Mi, redis 50m/64Mi, redis-secret-init Job 50m/64Mi
+#   = 550m / ~1.1 GiB; limits 3.1 CPU / 2.75 GiB.
+# The quota leaves room for a rolling update (one extra pod per Deployment)
+# and for the ArgoCD Image Updater, which is installed here later.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: 1500m
+    requests.memory: 3Gi
+    limits.cpu: "6"
+    limits.memory: 6Gi
+    persistentvolumeclaims: "0"     # ArgoCD keeps its state in Kubernetes objects, not on disk
+    services.nodeports: "0"         # the UI is reached only through the Ingress
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 1Gi }

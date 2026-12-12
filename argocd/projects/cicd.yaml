@@ -1,0 +1,33 @@
+# cicd.yaml - AppProject "cicd": Jenkins.
+#
+# Applied by the root Application (argocd/root-app.yaml), sync-wave -1.
+# Used by the Application "jenkins" (argocd/apps/jenkins.yaml), which deploys
+# manifests/cicd into the namespace cicd.
+#
+# No cluster-wide kinds: Jenkins' volume (PV) and StorageClass belong to
+# "cluster-base". The Role/RoleBinding below only give Jenkins rights INSIDE
+# cicd (starting build pods) - Jenkins never deploys with kubectl.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: cicd
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Jenkins (namespace cicd)
+  sourceRepos:
+    - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: cicd }
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: "", kind: ServiceAccount }
+    - { group: "", kind: ConfigMap }
+    - { group: "", kind: Service }
+    - { group: "", kind: PersistentVolumeClaim }
+    - { group: apps, kind: StatefulSet }
+    - { group: rbac.authorization.k8s.io, kind: Role }
+    - { group: rbac.authorization.k8s.io, kind: RoleBinding }

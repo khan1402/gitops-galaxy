@@ -240,6 +240,16 @@ helperResources:
     cpu: 200m
     memory: 128Mi
 
+# PruneLast demo (scripts/demo/argocd-prune-last.sh): a ConfigMap whose name
+# contains "generation", loaded by the frontend pods. Changing the generation
+# creates a new ConfigMap and makes the old one an orphan that ArgoCD prunes -
+# after the rollout, because of PruneLast. Off by default (only app-dev).
+pruneDemo:
+  # -- Render the versioned ConfigMap and load it into the frontend pods.
+  enabled: false
+  # -- Part of the ConfigMap name; the demo script switches it between "a" and "b".
+  generation: "a"
+
 # -- Lifecycle hook (post-install, post-upgrade): after every install/upgrade,
 # check end to end that the frontend serves the page AND reaches the backend,
 # both on the deployed versions. A failing check marks the Helm release (or

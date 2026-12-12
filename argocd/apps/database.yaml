@@ -1,0 +1,52 @@
+# database.yaml - ArgoCD Application "database": the PostgreSQL cluster + its test Job.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Two sources (multi-source Application):
+#   1. the official CloudNativePG chart "cluster" 0.9.0, pinned, with the values
+#      in database/cluster-values.yaml (Cluster galaxy-db, 1 instance, 2Gi,
+#      one database per environment)
+#   2. this repo: "$values" for that values file AND the folder database/,
+#      but only test-job.yaml from it - the Job galaxy-db-test, a PostSync hook
+#      that connects to PostgreSQL after every sync and must print PASS.
+# The chart's own "helm test" Job is ignored by ArgoCD (Helm test hooks have
+# no sync phase), hence the separate test Job.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: database
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"     # after the operator is Healthy
+spec:
+  project: platform
+  sources:
+    - repoURL: https://cloudnative-pg.github.io/charts
+      chart: cluster
+      targetRevision: 0.9.0
+      helm:
+        releaseName: galaxy-db
+        valueFiles:
+          - $values/database/cluster-values.yaml
+    - repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+      targetRevision: main
+      ref: values
+      path: database
+      directory:
+        include: test-job.yaml          # the *-values.yaml files are not Kubernetes objects
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: database
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # On a fresh cluster the Cluster/Database kinds exist only once the
+      # operator's CRDs are installed; skip the dry run for unknown kinds
+      # instead of failing the whole sync.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

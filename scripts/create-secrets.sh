@@ -14,6 +14,9 @@
 #                               passwords of the staging/prod database roles
 #                               (random, generated once, never overwritten)
 #   argocd/repo-gitops-galaxy   ArgoCD's read-only login for the Gitea repository
+#   argocd/argocd-secret        password of the ArgoCD user "developer"
+#                               (only a bcrypt hash is stored, added to the
+#                               Secret the argo-cd chart created)
 #
 # Secrets are kept OUT of Git and out of ArgoCD on purpose. ArgoCD prunes only
 # resources it created itself (they carry its tracking annotation); Secrets
@@ -25,7 +28,10 @@
 #
 # Rotation: change a value in secrets.env, run this script again, then:
 #   kubectl -n cicd rollout restart statefulset/jenkins
-# (ArgoCD notices a changed repository Secret by itself - no restart needed.)
+# (ArgoCD notices a changed repository Secret by itself - no restart needed.
+# A new developer password works at once; old developer sessions end.)
+#
+# Needs the argocd CLI (scripts/install-tools.sh) for the bcrypt hash.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -45,7 +51,7 @@ set -a
 set +a
 
 required=(JENKINS_ADMIN_PASSWORD GITEA_USERNAME GITEA_TOKEN ARGOCD_REPO_USERNAME ARGOCD_REPO_TOKEN
-          DOCKERHUB_USERNAME DOCKERHUB_TOKEN SLACK_WEBHOOK_URL)
+          ARGOCD_DEVELOPER_PASSWORD DOCKERHUB_USERNAME DOCKERHUB_TOKEN SLACK_WEBHOOK_URL)
 for name in "${required[@]}"; do
   [[ -n "${!name:-}" ]] || { echo "ERROR: $name is empty in $ENV_FILE"; exit 1; }
 done
@@ -127,6 +133,28 @@ if has_namespace argocd; then
       argocd.argoproj.io/secret-type=repository \
       app.kubernetes.io/part-of=gitops-galaxy \
   | apply
+
+  # Local ArgoCD user "developer" (declared in argocd/install/values.yaml,
+  # accounts.developer). ArgoCD reads its password from argocd-secret:
+  #   accounts.developer.password       bcrypt hash - never the plain password
+  #   accounts.developer.passwordMtime  when it was set; sessions (tokens)
+  #                                     issued before this time stop working
+  # "argocd account bcrypt" reads the password from stdin (not from the
+  # command line) and prints "Password: <hash>"; grep keeps only the hash.
+  # The patch only adds these two keys; everything else in argocd-secret
+  # (e.g. the server's signing key) stays as it is.
+  echo "==> argocd/argocd-secret (password of the ArgoCD user 'developer')"
+  if kubectl get secret argocd-secret --namespace argocd >/dev/null 2>&1; then
+    command -v argocd >/dev/null || { echo "ERROR: argocd CLI not found - run scripts/install-tools.sh"; exit 1; }
+    # shellcheck disable=SC2016  # the $ in the grep pattern is meant literally
+    HASH="$(printf '%s\n' "$ARGOCD_DEVELOPER_PASSWORD" | argocd account bcrypt | grep -o '\$2[aby]\$.*' || true)"
+    [[ -n "$HASH" ]] || { echo "ERROR: could not create the bcrypt hash"; exit 1; }
+    kubectl patch secret argocd-secret --namespace argocd --type merge \
+      --patch-file <(printf '{"stringData":{"accounts.developer.password":"%s","accounts.developer.passwordMtime":"%s"}}' \
+                       "$HASH" "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+  else
+    echo "    SKIPPED: argocd-secret does not exist yet - run scripts/install-argocd.sh first"
+  fi
 fi
 
 echo "Done. Values are stored only in the cluster - check with:"
@@ -134,3 +162,4 @@ echo "  kubectl get secrets -n cicd"
 echo "  kubectl get secrets -n database"
 echo "  kubectl get secrets -n argocd -l argocd.argoproj.io/secret-type=repository"
 echo "  argocd repo list      # after argocd login: CONNECTION STATE must be Successful"
+echo "  argocd login argocd.192.168.0.122.nip.io --grpc-web --plaintext --username developer"

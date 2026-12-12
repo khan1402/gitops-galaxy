@@ -25,3 +25,9 @@ frontend:
 ingress:
   enabled: true
   host: app-dev.192.168.0.122.nip.io
+
+# PruneLast demo, dev only. scripts/demo/argocd-prune-last.sh switches the
+# generation between "a" and "b" in a commit; keep the line format as it is.
+pruneDemo:
+  enabled: true
+  generation: "a"

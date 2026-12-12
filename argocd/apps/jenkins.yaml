@@ -1,0 +1,32 @@
+# jenkins.yaml - ArgoCD Application "jenkins": Jenkins in the namespace cicd.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Deploys manifests/cicd/ (StatefulSet, Service, PVC, ServiceAccounts, RBAC,
+# JCasC ConfigMap). Its volume (PV + StorageClass) and Ingress come from
+# "cluster-base"; its Secrets from scripts/create-secrets.sh (not in Git).
+# Jenkins itself never deploys with kubectl: it changes Git, ArgoCD deploys.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: jenkins
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"     # last: needs its volume, Ingress and Secrets
+spec:
+  project: cicd
+  source:
+    repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+    targetRevision: main
+    path: manifests/cicd
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cicd
+  syncPolicy:
+    automated:
+      prune: true      # the PVC is protected with Prune=false,Delete=false (pvc.yaml)
+      selfHeal: true
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

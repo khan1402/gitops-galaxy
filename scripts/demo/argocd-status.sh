@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# argocd-status.sh - review demo: ArgoCD is installed, reachable and manages everything.
+#
+# Runs on the WSL laptop (kubectl connected to the cluster), read-only:
+#   argocd login argocd.192.168.0.122.nip.io --grpc-web --plaintext --username developer
+#   bash scripts/demo/argocd-status.sh
+# (Logged in as admin, "argocd app list" shows all Applications; as
+# developer only the gitops-galaxy project - which is the RBAC working.)
+#
+# Shows and checks:
+#   - the web UI answers through the Ingress
+#   - every ArgoCD component (Deployments + the controller StatefulSet) is ready
+#   - the argocd CLI is logged in and lists the Applications
+#   - every Application is Synced and Healthy (kubectl sees all of them)
+#   - ArgoCD can read the Gitea repository: app-dev is synced to the newest
+#     commit of main, and no Application reports a ComparisonError
+# Finishes in a few seconds.
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+need kubectl argocd curl jq git
+
+NS=argocd
+UI="http://argocd.192.168.0.122.nip.io"
+REPO="https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git"
+APPS=(cluster-base cnpg-operator database app-dev jenkins)
+
+step "Web UI through the Ingress: $UI"
+code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$UI/" || true)"
+title="$(curl -s -m 5 "$UI/" | grep -o '<title>[^<]*</title>' || true)"
+echo "HTTP $code  $title"
+verify "UI answers with HTTP 200" test "$code" = "200"
+
+step "ArgoCD components (namespace $NS)"
+run kubectl get deployments,statefulsets -n "$NS"
+verify "all ArgoCD Deployments are Available" \
+  kubectl wait deployment --all -n "$NS" --for=condition=Available --timeout=5s
+ready="$(kubectl get statefulset argocd-application-controller -n "$NS" -o jsonpath='{.status.readyReplicas}/{.spec.replicas}' || true)"
+verify "application controller StatefulSet ready ($ready)" test "$ready" = "1/1"
+run kubectl get pods -n "$NS"
+
+step "argocd CLI"
+user="$(argocd account get-user-info -o json 2>/dev/null | jq -r 'select(.loggedIn) | .username' || true)"
+if [[ -n "$user" ]]; then
+  echo "Logged in as: $user"
+  run argocd app list
+  check 0 "argocd CLI logged in as '$user' and lists Applications"
+else
+  echo "Not logged in. Run first:"
+  echo "  argocd login argocd.192.168.0.122.nip.io --grpc-web --plaintext --username developer"
+  check 1 "argocd CLI logged in"
+fi
+
+step "Every Application: sync status and health (kubectl sees all of them)"
+run kubectl get applications -n "$NS" \
+  -o custom-columns='NAME:.metadata.name,PROJECT:.spec.project,SYNC:.status.sync.status,HEALTH:.status.health.status,REVISION:.status.sync.revision'
+apps_json="$(kubectl get applications -n "$NS" -o json)"
+for app in root "${APPS[@]}"; do
+  state="$(jq -r --arg a "$app" '.items[] | select(.metadata.name == $a) | "\(.status.sync.status)/\(.status.health.status)"' <<<"$apps_json")"
+  verify "$app is Synced/Healthy (${state:-missing})" test "$state" = "Synced/Healthy"
+done
+
+step "Repository access: ArgoCD reads Gitea"
+errors="$(jq -r '.items[] | .metadata.name as $n | (.status.conditions // [])[] | select(.type | test("Error")) | "\($n): \(.type): \(.message)"' <<<"$apps_json")"
+[[ -n "$errors" ]] && echo "$errors"
+verify "no Application reports a ComparisonError or other error" test -z "$errors"
+synced="$(jq -r '.items[] | select(.metadata.name == "app-dev") | .status.sync.revision' <<<"$apps_json")"
+latest="$(timeout 10 git ls-remote "$REPO" refs/heads/main 2>/dev/null | cut -f1 || true)"
+echo "app-dev synced to : ${synced:-none}"
+echo "main on Gitea     : ${latest:-unknown (git ls-remote failed - check your Gitea login)}"
+same_commit() { [[ -n "$1" && "$1" == "$2" ]]; }
+verify "app-dev runs the newest commit of main" same_commit "$latest" "$synced"
+
+finish

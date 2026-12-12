@@ -1,0 +1,73 @@
+# root-app.yaml - the root of the app-of-apps tree: AppProject "bootstrap" + Application "root".
+#
+# Applied ONCE by hand (scripts/deploy-all.sh), on the WSL laptop:
+#   kubectl apply -f argocd/root-app.yaml
+# From then on everything comes from Git: "root" reads argocd/projects/ and
+# argocd/apps/ and creates/updates/deletes the AppProjects and child
+# Applications found there; each child Application deploys one part:
+#
+#   root (this file, project bootstrap)
+#   ├── AppProjects   default, platform, cluster-base, cicd, gitops-galaxy   wave -1
+#   ├── cluster-base  namespaces, quotas, storage, Ingresses                 wave 0
+#   ├── cnpg-operator CloudNativePG operator (Helm chart)                    wave 1
+#   ├── database      PostgreSQL cluster (Helm chart) + test Job             wave 2
+#   ├── app-dev       the app, dev environment (charts/gitops-galaxy)        wave 2
+#   └── jenkins       Jenkins (manifests/cicd)                               wave 3
+#
+# Sync waves: root applies lower waves first and waits until they are Healthy
+# (the health check for Application objects is in argocd/install/values.yaml),
+# so the operator runs before the database is created, and so on.
+#
+# The root Application itself is not in Git-managed folders on purpose (it
+# would manage itself). Changing this file = run the kubectl apply again.
+---
+# AppProject "bootstrap": the root app may ONLY create ArgoCD's own objects
+# (Applications, AppProjects) in the argocd namespace, and only from this repo.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: bootstrap
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  description: The root Application (app-of-apps) - only ArgoCD objects
+  sourceRepos:
+    - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: argocd }
+  clusterResourceWhitelist: []
+  namespaceResourceWhitelist:
+    - { group: argoproj.io, kind: Application }
+    - { group: argoproj.io, kind: AppProject }
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: root
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  # No "resources-finalizer.argocd.argoproj.io": deleting this Application
+  # leaves the child Applications (and everything they deployed) running.
+spec:
+  project: bootstrap
+  source:
+    repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+    targetRevision: main
+    path: argocd
+    directory:
+      recurse: true
+      # Only these two folders: argocd/install/ is plain Helm (install-argocd.sh)
+      # and this file is applied by hand.
+      include: "{apps/*.yaml,projects/*.yaml}"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true      # an Application file deleted from Git -> the Application is removed
+      selfHeal: true   # an Application edited by hand (UI/kubectl) -> reset to Git
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

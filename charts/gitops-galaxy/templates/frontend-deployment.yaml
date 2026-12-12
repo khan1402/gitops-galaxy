@@ -50,6 +50,11 @@ spec:
           envFrom:
             - configMapRef:
                 name: {{ include "gitops-galaxy.componentName" $ctx }}
+            {{- if .Values.pruneDemo.enabled }}
+            # Versioned ConfigMap of the PruneLast demo (prune-demo-configmap.yaml)
+            - configMapRef:
+                name: {{ include "gitops-galaxy.fullname" . }}-prune-demo-{{ .Values.pruneDemo.generation }}
+            {{- end }}
           env:
             {{- include "gitops-galaxy.env" $ctx | nindent 12 }}
           resources:

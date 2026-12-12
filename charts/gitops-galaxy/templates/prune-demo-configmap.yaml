@@ -1,0 +1,27 @@
+{{- /*
+prune-demo-configmap.yaml - a VERSIONED ConfigMap, only for the PruneLast demo.
+
+Rendered only with pruneDemo.enabled (values-dev.yaml). Its NAME contains
+pruneDemo.generation (e.g. gitops-galaxy-prune-demo-a). The frontend pods
+load it (envFrom in frontend-deployment.yaml), so changing the generation
+in Git means, in ONE sync:
+  1. a new ConfigMap (…-prune-demo-b) is created
+  2. the frontend Deployment rolls out new pods that use the new ConfigMap
+  3. the old ConfigMap (…-prune-demo-a) is no longer in Git -> ArgoCD prunes it
+With the sync option PruneLast=true (argocd/apps/app-dev.yaml), step 3 waits
+until steps 1-2 are applied and healthy, so old pods never lose the ConfigMap
+they still use. scripts/demo/argocd-prune-last.sh shows this order.
+The app itself ignores the variable; it only makes the dependency real.
+*/ -}}
+{{- if .Values.pruneDemo.enabled }}
+{{- $ctx := dict "root" $ "component" "frontend" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "gitops-galaxy.fullname" . }}-prune-demo-{{ .Values.pruneDemo.generation }}
+  labels:
+    {{- include "gitops-galaxy.labels" $ctx | nindent 4 }}
+    gitops-galaxy/prune-demo: "true"
+data:
+  PRUNE_DEMO_GENERATION: {{ .Values.pruneDemo.generation | quote }}
+{{- end }}

@@ -1,0 +1,30 @@
+# default.yaml - locks down ArgoCD's built-in "default" AppProject.
+#
+# Applied by the root Application (argocd/root-app.yaml) from Git; ArgoCD
+# itself creates "default" at install time and the root app adopts it.
+#
+# Out of the box "default" allows ANY repository, ANY cluster/namespace and
+# ANY resource kind. An Application put into it by mistake could deploy
+# anything anywhere. In this project every Application uses its own project
+# (platform, cluster-base, cicd, gitops-galaxy, bootstrap), so "default" is
+# emptied: no sources, no destinations, no resource kinds.
+# (It cannot be deleted - ArgoCD recreates it.)
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    # Projects are applied before the Applications that use them.
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Unused - locked down on purpose
+  sourceRepos: []
+  destinations: []
+  clusterResourceWhitelist: []
+  # An EMPTY namespaced whitelist can be read as "not set" (= everything
+  # allowed), so namespaced kinds are blocked with an explicit blacklist.
+  namespaceResourceBlacklist:
+    - { group: "*", kind: "*" }

@@ -284,24 +284,172 @@ Sources: docs/user-guide/helm.md and the hook code in
 
 ---
 
+## Group 2 - ArgoCD: install, RBAC, AppProjects, app-of-apps
+
+### Did
+- **ArgoCD install (plain Helm, bootstrap)**: chart `argo-cd` 10.20.9 (ArgoCD
+  v3.6.6), the newest stable entry in https://argoproj.github.io/argo-helm
+  on 2026-12-12.
+  - argocd/install/values.yaml: UI host `argocd.192.168.0.122.nip.io`,
+    reconciliation 30 s (+ max 5 s jitter), self-heal backoff capped at 30 s,
+    `server.insecure: true`, Dex and notifications off, ApplicationSet on,
+    chart NetworkPolicies off, small resources, Application health check (Lua)
+    for app-of-apps waves.
+  - argocd/install/namespace.yaml: namespace `argocd` (Pod Security
+    `restricted`; every ArgoCD container is compatible) + quota + LimitRange.
+  - scripts/install-argocd.sh: `helm upgrade --install --wait`, pinned chart
+    straight from the repo (`--repo`), header explains why ArgoCD does not
+    manage itself.
+- **ArgoCD RBAC** (configs.rbac): `policy.default: ""` (no access), local user
+  `developer` = role `gitops-galaxy-readonly` (get applications + logs in
+  project gitops-galaxy, get that project). Admin kept for setup; how to
+  disable it is in values.yaml. The developer password is set by
+  scripts/create-secrets.sh (`ARGOCD_DEVELOPER_PASSWORD` → bcrypt hash →
+  argocd-secret).
+- **AppProjects** (argocd/projects/): `platform` (CNPG operator + database),
+  `cluster-base`, `cicd`, `gitops-galaxy` (Gitea repo only; app-dev/staging/prod
+  only; no cluster-scoped kinds), and `default` locked down. The `bootstrap`
+  project of the root app is in argocd/root-app.yaml.
+- **App-of-apps**: argocd/root-app.yaml (applied once by hand) → argocd/apps/:
+  cluster-base (wave 0), cnpg-operator (1), database (2), app-dev (2),
+  jenkins (3). Projects are wave -1.
+- **app-dev**: automated prune + selfHeal, `PruneLast`, `ApplyOutOfSyncOnly`,
+  `RespectIgnoreDifferences`, ignoreDifferences on the frontend Deployment
+  `/spec/replicas`, retry 5x with backoff 5 s ×2 up to 1 min. Every option is
+  commented with the requirement it covers.
+- **Chart addition for the PruneLast demo**: `pruneDemo` values +
+  templates/prune-demo-configmap.yaml, a ConfigMap whose name contains a
+  "generation"; the frontend loads it (envFrom). Enabled only in values-dev.yaml.
+- **Demos**: argocd-status.sh, argocd-drift.sh, argocd-prune-last.sh,
+  argocd-rbac.sh.
+- **scripts/deploy-all.sh** (full install order) and **scripts/validate.sh**
+  (offline checks; `--live` adds the read-only demos).
+
+### Decisions
+- **ArgoCD is not managed by ArgoCD.** Bootstrap needs a first installer anyway;
+  a broken self-managed ArgoCD cannot sync its own fix; and keeping the
+  `argocd` namespace and ArgoCD's objects out of every Application means no
+  prune or deleted Application can remove ArgoCD. Upgrades = change the
+  pinned version, run install-argocd.sh again.
+- **TLS: plain HTTP behind the Ingress (`server.insecure: true`).** Everything
+  is reachable only on the home network, there is no trusted certificate for
+  `*.nip.io`, and a self-signed one only adds browser warnings and `--insecure`
+  flags. The CLI uses `--grpc-web --plaintext`. In production: TLS at the
+  Ingress (e.g. cert-manager).
+- **30 s reconciliation** (default 120 s + 60 s jitter) so a Git change shows
+  within ~35 s. Drift in the cluster is seen at once (watch), and self-heal
+  retries back off at most 30 s instead of 300 s.
+- **Least privilege per AppProject**: each project lists only the source
+  repos, namespaces and kinds its Applications render (checked against
+  `helm template` output by validate.sh, step 5). Pods/PVCs/Secrets created by
+  the CNPG operator are not ArgoCD's, so they are not listed.
+- **No resources finalizer on any Application**: deleting an Application only
+  stops management; nothing running is deleted by accident. Namespaces, the
+  Jenkins PV/PVC and the StorageClass also carry `Prune=false,Delete=false`.
+- **Multi-source Applications** for the CNPG charts: chart from the official
+  repo, values from this repo (`$values`). The database app's second source
+  also deploys `database/test-job.yaml` (directory `include`).
+- **cnpg-operator**: `ServerSideApply=true` (1.3 MB CRDs) and ignoreDifferences
+  on the webhook `caBundle` (written by the operator at runtime).
+- **PruneLast demo commits to Git.** In GitOps a resource is pruned only when
+  it leaves Git, so the demo must change Git. argocd-prune-last.sh commits and
+  pushes one line (`pruneDemo.generation`) and refuses to run without `--push`.
+- **Chart NetworkPolicies off**, for the same reason as Group 0: Minikube's
+  default network plugin does not enforce them.
+
+### Kubernetes RBAC vs ArgoCD RBAC
+- **Kubernetes RBAC** (Role/ClusterRole + bindings, checked by the API server)
+  decides what a ServiceAccount or user may do with Kubernetes objects. In
+  this project: the ArgoCD components' rights come from the argo-cd chart
+  (the controller can manage any resource, because it applies what the
+  Applications contain); Jenkins' rights are in manifests/cicd/rbac.yaml.
+- **ArgoCD RBAC** (argocd-rbac-cm, set in argocd/install/values.yaml under
+  `configs.rbac`, checked by argocd-server) decides what a person or API token
+  may do through the ArgoCD UI/CLI/API: which Applications they see, sync,
+  delete. A user never gets Kubernetes rights from it.
+- **AppProjects** sit between the two: they limit what an Application may
+  deploy (repos, namespaces, kinds), whatever the controller's Kubernetes
+  rights are.
+
+### Problem / Fix
+- **Problem:** the argo-cd chart creates 4 NetworkPolicies by default.
+  **Fix:** `global.networkPolicy.create: false` (not enforced on Minikube;
+  the project has no NetworkPolicies, Group 0).
+- **Problem:** create-secrets.sh adds the developer password to
+  argocd-secret, which Helm owns; a later `helm upgrade` could wipe it.
+  **Fix:** checked the chart template: argocd-secret has no `data` block unless
+  webhook secrets are set in values, so Helm never touches added keys.
+- **Problem:** an Application's destination namespace must match its project.
+  cluster-base deploys to many namespaces and has no single one.
+  **Fix:** destination `cicd` as a default only; validate.sh checks that every
+  namespaced object in those folders sets its own namespace.
+- **Problem:** an empty `namespaceResourceWhitelist: []` can be read as
+  "not set" (= all kinds allowed).
+  **Fix:** the `default` project blocks namespaced kinds with an explicit
+  `namespaceResourceBlacklist` of `*/*`.
+- **Problem:** `argocd admin settings rbac can` exits non-zero both for "No"
+  and for errors (e.g. no cluster connection). Counting every non-zero exit
+  as "denied" would let the deny checks pass without any policy.
+  **Fix:** argocd-rbac.sh reads the printed answer: `Yes`, `No`, anything
+  else = ERROR (tested with an empty kubeconfig).
+- **Problem:** child Applications have no health status of their own since
+  ArgoCD v1.8, so app-of-apps sync waves would not wait for a child to be
+  Healthy.
+  **Fix:** the Lua health check for `argoproj.io/Application` from the
+  ArgoCD docs, in `configs.cm`.
+- **Problem:** `argocd account bcrypt` prints `Password: <hash>`.
+  **Fix:** it reads the password from stdin; `grep -o '\$2[aby]\$.*'` keeps
+  only the hash, and the password never appears on a command line.
+- **Problem:** the chart's `helm test` Pod is a Helm hook of type `test`.
+  **Fix:** checked: ArgoCD never applies test hooks (no sync phase), so the
+  gitops-galaxy project does not need to allow `Pod`.
+
+### Open points for later groups
+- Users `ci` (Jenkins) and `image-updater` with scoped tokens (Prompt 2).
+- app-staging / app-prod via ApplicationSet; the bootstrap project then also
+  needs the kind `ApplicationSet`.
+- Right after app-dev is created, ArgoCD can show the HPA as Degraded for
+  up to a minute, until metrics-server has the first pod metrics.
+- **Jenkins job has no SCM polling trigger** (manifests/cicd/jenkins-casc.yaml).
+  The Application "jenkins" starts Jenkins now, but the Jenkinsfile is still
+  the Project 5 version that deploys with kubectl. With `pollSCM` on, the job
+  would build within a minute (a job without builds is built at the first
+  poll), push git-SHA tags to Docker Hub, fail at the deploy stage and post to
+  Slack. Prompt 2: new GitOps Jenkinsfile, then the trigger comes back.
+
+---
+
 ## Live-test checklist
 
 Run in order. Mark each line when it has passed on the live cluster.
 
 ### Group 0
-- [ ] WSL: `bash scripts/install-tools.sh` → all four tools installed, PATH check all `OK`
-- [ ] WSL: `kubectl version` → client v1.37.4, server v1.37.x
-- [ ] WSL: namespaces + quotas applied, `kubectl get ns -l app.kubernetes.io/part-of=gitops-galaxy` lists 6 namespaces
-- [ ] WSL: `kubectl describe quota,limitrange -n app-dev` shows the numbers from quotas.yaml
-- [ ] WSL: a root pod is rejected in app-dev (Pod Security `restricted`)
-- [ ] WSL: storage applied, `kubectl get pv jenkins-home` → STATUS Available
-- [ ] WSL: `bash scripts/create-secrets.sh` → cicd Secrets created, argocd skipped (namespace comes in Group 2)
+- [x] WSL: `bash scripts/install-tools.sh` → all four tools installed, PATH check all `OK`
+- [x] WSL: `kubectl version` → client v1.37.4, server v1.37.x
+- [x] WSL: namespaces + quotas applied, `kubectl get ns -l app.kubernetes.io/part-of=gitops-galaxy` lists 6 namespaces
+- [x] WSL: `kubectl describe quota,limitrange -n app-dev` shows the numbers from quotas.yaml
+- [x] WSL: a root pod is rejected in app-dev (Pod Security `restricted`)
+- [x] WSL: storage applied, `kubectl get pv jenkins-home` → STATUS Available
+- [x] WSL: `bash scripts/create-secrets.sh` → cicd Secrets created, argocd skipped (namespace comes in Group 2)
 
 ### Group 1
-- [ ] galaxy-vm: images zeek14/galaxy-{backend,frontend}:{0.9.0,1.0.0} built and pushed (public on Docker Hub)
-- [ ] WSL: `bash scripts/create-secrets.sh` → database/galaxy-db-app-staging and -prod created
-- [ ] WSL: `bash scripts/demo/helm-values-demo.sh` → RESULT: PASS (run once as warm-up, then timed)
-- [ ] WSL: `bash scripts/demo/helm-rollback.sh` → RESULT: PASS, history shows failed + "Rollback to N"
-- [ ] WSL: `bash scripts/demo/helm-test.sh` → RESULT: PASS
-- [ ] Browser: http://helm-demo.192.168.0.122.nip.io/ shows "gitops galaxy 🌌"
+- [x] galaxy-vm: images zeek14/galaxy-{backend,frontend}:{0.9.0,1.0.0} built and pushed (public on Docker Hub) - proven by the demos pulling 0.9.0 and 1.0.0
+- [x] WSL: `bash scripts/create-secrets.sh` → database/galaxy-db-app-staging and -prod created
+- [x] WSL: `bash scripts/demo/helm-values-demo.sh` → RESULT: PASS (run once as warm-up, then timed) - 24 s (reset skipped), 43 s (with reset), 2026-12-12
+- [x] WSL: `bash scripts/demo/helm-rollback.sh` → RESULT: PASS, history shows failed + "Rollback to N" - 37 s, diff = readiness path only, 2026-12-12
+- [x] WSL: `bash scripts/demo/helm-test.sh` → RESULT: PASS (2026-12-12)
+- [ ] Browser: http://helm-demo.192.168.0.122.nip.io/ shows "gitops galaxy 🌌" (page reachable through the Ingress: verified by curl in the demos; browser view not reported yet)
 - [ ] (after Group 2) WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS
+
+### Group 2
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline)
+- [ ] WSL: `ARGOCD_DEVELOPER_PASSWORD` filled in security/secrets/secrets.env
+- [ ] WSL: `bash scripts/deploy-all.sh` → every Application Synced/Healthy
+- [ ] WSL: `kubectl get networkpolicy -n argocd` → none; `kubectl get pods -n argocd` → all Running
+- [ ] WSL: admin login with the initial password, `argocd repo list` → Successful
+- [ ] WSL: `bash scripts/demo/argocd-status.sh` (logged in as developer) → RESULT: PASS
+- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS
+- [ ] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS
+- [ ] WSL: `bash scripts/demo/argocd-prune-last.sh --push` → RESULT: PASS
+- [ ] Browser: http://argocd.192.168.0.122.nip.io/ as developer shows only app-dev, Sync button refused
+- [ ] WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS (from Group 1)

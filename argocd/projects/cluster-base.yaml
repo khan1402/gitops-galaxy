@@ -1,0 +1,39 @@
+# cluster-base.yaml - AppProject "cluster-base": namespaces, quotas, storage, Ingress.
+#
+# Applied by the root Application (argocd/root-app.yaml), sync-wave -1.
+# Used by the Application "cluster-base" (argocd/apps/cluster-base.yaml),
+# which deploys manifests/namespaces, manifests/storage and manifests/ingress.
+#
+# It may create Namespaces, a PersistentVolume and a StorageClass (cluster-wide)
+# plus quotas and Ingresses - and nothing else (no workloads, no RBAC).
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: cluster-base
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: Namespaces, quotas, Jenkins storage and the tool Ingresses
+  sourceRepos:
+    - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+  # "argocd" is listed only for the Ingress of the ArgoCD UI. The argocd
+  # Namespace object itself is NOT in Git (scripts/install-argocd.sh).
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: argocd }
+    - { server: https://kubernetes.default.svc, namespace: database }
+    - { server: https://kubernetes.default.svc, namespace: cicd }
+    - { server: https://kubernetes.default.svc, namespace: app-dev }
+    - { server: https://kubernetes.default.svc, namespace: app-staging }
+    - { server: https://kubernetes.default.svc, namespace: app-prod }
+    - { server: https://kubernetes.default.svc, namespace: helm-demo }
+  clusterResourceWhitelist:
+    - { group: "", kind: Namespace }
+    - { group: "", kind: PersistentVolume }          # Jenkins home (fixed hostPath volume)
+    - { group: storage.k8s.io, kind: StorageClass }  # "manual", for that volume
+  namespaceResourceWhitelist:
+    - { group: "", kind: ResourceQuota }
+    - { group: "", kind: LimitRange }
+    - { group: networking.k8s.io, kind: Ingress }

@@ -1,0 +1,58 @@
+# cnpg-operator.yaml - ArgoCD Application "cnpg-operator": the CloudNativePG operator.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Two sources (multi-source Application):
+#   1. the official chart cloudnative-pg 0.30.0 (operator 1.31.0), pinned
+#   2. this repo, only as "$values": the values file database/operator-values.yaml
+#      stays in Git next to everything else, while the chart comes from the
+#      CloudNativePG Helm repository unchanged.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cnpg-operator
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"     # before "database": it brings the Cluster CRD
+spec:
+  project: platform
+  sources:
+    - repoURL: https://cloudnative-pg.github.io/charts
+      chart: cloudnative-pg
+      targetRevision: 0.30.0
+      helm:
+        releaseName: cnpg-operator
+        valueFiles:
+          - $values/database/operator-values.yaml
+    - repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: database
+  # The operator writes its own CA certificate into the webhook configurations
+  # at runtime (caBundle). Git does not know it, so ArgoCD ignores that field -
+  # otherwise the app would be OutOfSync forever and self-heal would keep
+  # removing the certificate.
+  ignoreDifferences:
+    - group: admissionregistration.k8s.io
+      kind: MutatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+    - group: admissionregistration.k8s.io
+      kind: ValidatingWebhookConfiguration
+      jqPathExpressions: [".webhooks[]?.clientConfig.caBundle"]
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # The CNPG CRDs are ~1.3 MB; client-side apply would store a copy in the
+      # last-applied annotation, which is limited to 256 KB. Server-side apply
+      # has no such annotation.
+      - ServerSideApply=true
+      # Keep the ignored caBundle also when a sync happens.
+      - RespectIgnoreDifferences=true
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

@@ -87,16 +87,13 @@ data:
     jobs:
       - script: |
           pipelineJob('gitops-galaxy') {
-            description('Tests, builds (Kaniko) and scans (Trivy) the app. Checks Gitea for new commits every minute.')
-            properties {
-              pipelineTriggers {
-                triggers {
-                  pollSCM {
-                    scmpoll_spec('* * * * *')
-                  }
-                }
-              }
-            }
+            description('Tests, builds (Kaniko) and scans (Trivy) the app. Started by hand until the GitOps Jenkinsfile exists.')
+            // NO SCM polling trigger for now: the Jenkinsfile is still the old
+            // version that deploys with kubectl. With polling on, Jenkins would
+            // start it within a minute (a job with no build yet is built at the
+            // first poll): pushes git-SHA image tags, fails at the deploy stage,
+            // posts to Slack. The trigger comes back together with the new
+            // Jenkinsfile (Prompt 2).
             definition {
               cpsScm {
                 scm {
