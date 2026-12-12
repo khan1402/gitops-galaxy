@@ -16,3 +16,6 @@ security/secrets/secrets.env
 *.log
 
 answers.md
+# Local-only files (not pushed): Claude Code rules and the school task brief
+CLAUDE.md
+docs/task/
