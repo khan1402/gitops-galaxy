@@ -70,7 +70,7 @@ ArgoCD is installed.
 Initial admin password (only needed for the first setup; it is NOT printed here):
   argocd admin initial-password -n $NAMESPACE
 CLI login:
-  argocd login $UI_HOST --grpc-web --plaintext --username admin
+  argocd login $UI_HOST:80 --grpc-web --plaintext --username admin
 
 Next: bash scripts/create-secrets.sh   (repository login + developer password)
 EOF

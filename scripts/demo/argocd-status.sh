@@ -2,15 +2,17 @@
 # argocd-status.sh - review demo: ArgoCD is installed, reachable and manages everything.
 #
 # Runs on the WSL laptop (kubectl connected to the cluster), read-only:
-#   argocd login argocd.192.168.0.122.nip.io --grpc-web --plaintext --username developer
+#   argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username developer
 #   bash scripts/demo/argocd-status.sh
-# (Logged in as admin, "argocd app list" shows all Applications; as
-# developer only the gitops-galaxy project - which is the RBAC working.)
+# Run it as developer: "argocd app list" must then show only Applications of
+# project gitops-galaxy (the RBAC limit is checked). As admin it shows all
+# Applications and the script prints a note instead of that check.
 #
 # Shows and checks:
 #   - the web UI answers through the Ingress
 #   - every ArgoCD component (Deployments + the controller StatefulSet) is ready
-#   - the argocd CLI is logged in and lists the Applications
+#   - the argocd CLI is logged in and lists the Applications; as developer
+#     only those of project gitops-galaxy
 #   - every Application is Synced and Healthy (kubectl sees all of them)
 #   - ArgoCD can read the Gitea repository: app-dev is synced to the newest
 #     commit of main, and no Application reports a ComparisonError
@@ -45,9 +47,20 @@ if [[ -n "$user" ]]; then
   echo "Logged in as: $user"
   run argocd app list
   check 0 "argocd CLI logged in as '$user' and lists Applications"
+  if [[ "$user" == "developer" ]]; then
+    # RBAC limit: developer may only see Applications of project gitops-galaxy.
+    projects="$(argocd app list -o json | jq -r '[.[].spec.project] | unique | join(",")')"
+    verify "developer sees only project gitops-galaxy (projects listed: '${projects:-none}')" \
+      test "$projects" = "gitops-galaxy"
+  else
+    echo "NOTE: logged in as '$user', who sees every Application. For the review, log in"
+    echo "      as developer to show the RBAC limit (only project gitops-galaxy):"
+    echo "        argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username developer"
+    echo "      (the RBAC check is skipped for '$user')"
+  fi
 else
   echo "Not logged in. Run first:"
-  echo "  argocd login argocd.192.168.0.122.nip.io --grpc-web --plaintext --username developer"
+  echo "  argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username developer"
   check 1 "argocd CLI logged in"
 fi
 

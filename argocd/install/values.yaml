@@ -97,7 +97,11 @@ configs:
     # (192.168.0.x), there is no trusted certificate for *.nip.io, and a
     # self-signed certificate would only add browser warnings and
     # "--insecure" flags. The argocd CLI then needs "--grpc-web --plaintext"
-    # (gRPC through an HTTP Ingress). In production: TLS at the Ingress with
+    # (gRPC through an HTTP Ingress) and the port ":80" in the server name:
+    #   argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext
+    # Without a port, "argocd login" first tests TLS on port 443, gets the
+    # ingress controller's default certificate (ingress.local) and asks
+    # "Proceed insecurely (y/n)?". In production: TLS at the Ingress with
     # a real certificate (e.g. cert-manager), and server.insecure stays true.
     server.insecure: true
     # Self-heal retries back off 2 s, 6 s, 18 s, ... (factor 3). Capped at 30 s

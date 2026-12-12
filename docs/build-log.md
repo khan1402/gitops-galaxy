@@ -334,7 +334,7 @@ Sources: docs/user-guide/helm.md and the hook code in
 - **TLS: plain HTTP behind the Ingress (`server.insecure: true`).** Everything
   is reachable only on the home network, there is no trusted certificate for
   `*.nip.io`, and a self-signed one only adds browser warnings and `--insecure`
-  flags. The CLI uses `--grpc-web --plaintext`. In production: TLS at the
+  flags. The CLI uses `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext`. In production: TLS at the
   Ingress (e.g. cert-manager).
 - **30 s reconciliation** (default 120 s + 60 s jitter) so a Git change shows
   within ~35 s. Drift in the cluster is seen at once (watch), and self-heal
@@ -404,6 +404,25 @@ Sources: docs/user-guide/helm.md and the hook code in
   **Fix:** checked: ArgoCD never applies test hooks (no sync phase), so the
   gitops-galaxy project does not need to allow `Pod`.
 
+- **Problem (live test):** argocd-drift.sh made both drifts at once and
+  checked only the last sync operation. ArgoCD healed them in TWO automated
+  partial syncs 3 s apart (ConfigMap, then Service). The Application status
+  keeps only the last operation, so the check saw only the Service and failed.
+  **Fix:** the demo makes the drifts one after the other and waits for each
+  self-heal sync, then checks that THAT sync applied only the drifted object
+  (compared with the number of objects the app manages). The automated syncs
+  are counted from the events (with Kubernetes' event `count`).
+- **Problem (live test):** every `argocd login <host> --grpc-web --plaintext`
+  asked "certificate is valid for ingress.local ... Proceed insecurely (y/n)?".
+  The login command always tests TLS first, and without a port it tests
+  `<host>:443`. nginx stream forwards 443 to ingress-nginx, which answers with
+  its default certificate (checked in the v3.6.6 source,
+  cmd/argocd/commands/login.go and util/grpc/grpc.go `TestTLS`).
+  **Fix:** the server is given with port 80:
+  `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext`.
+  The TLS test then finds plain HTTP, and `--plaintext` needs no prompt.
+  Changed everywhere the command is printed or documented.
+
 ### Open points for later groups
 - Users `ci` (Jenkins) and `image-updater` with scoped tokens (Prompt 2).
 - app-staging / app-prod via ApplicationSet; the bootstrap project then also
@@ -439,17 +458,19 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: `bash scripts/demo/helm-rollback.sh` → RESULT: PASS, history shows failed + "Rollback to N" - 37 s, diff = readiness path only, 2026-12-12
 - [x] WSL: `bash scripts/demo/helm-test.sh` → RESULT: PASS (2026-12-12)
 - [ ] Browser: http://helm-demo.192.168.0.122.nip.io/ shows "gitops galaxy 🌌" (page reachable through the Ingress: verified by curl in the demos; browser view not reported yet)
-- [ ] (after Group 2) WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS
+- [x] (after Group 2) WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS
 
 ### Group 2
 - [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline)
-- [ ] WSL: `ARGOCD_DEVELOPER_PASSWORD` filled in security/secrets/secrets.env
-- [ ] WSL: `bash scripts/deploy-all.sh` → every Application Synced/Healthy
+- [x] WSL: `ARGOCD_DEVELOPER_PASSWORD` filled in security/secrets/secrets.env
+- [x] WSL: `bash scripts/deploy-all.sh` → every Application Synced/Healthy (all 6 incl. root, 2026-12-12)
 - [ ] WSL: `kubectl get networkpolicy -n argocd` → none; `kubectl get pods -n argocd` → all Running
-- [ ] WSL: admin login with the initial password, `argocd repo list` → Successful
-- [ ] WSL: `bash scripts/demo/argocd-status.sh` (logged in as developer) → RESULT: PASS
-- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS
-- [ ] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS
-- [ ] WSL: `bash scripts/demo/argocd-prune-last.sh --push` → RESULT: PASS
+- [x] WSL: admin login with the initial password, `argocd repo list` → Successful
+- [x] WSL: `bash scripts/demo/argocd-status.sh` (logged in as developer) → RESULT: PASS, `argocd app list` shows only app-dev
+- [ ] WSL: re-run argocd-status.sh after the fix (new check: developer sees only project gitops-galaxy)
+- [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS
+- [ ] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS (first run: 1 FAIL, fixed - see Problem / Fix)
+- [x] WSL: `bash scripts/demo/argocd-prune-last.sh --push` → RESULT: PASS (new CM 3 s, rollout 21 s, old CM pruned 22 s)
 - [ ] Browser: http://argocd.192.168.0.122.nip.io/ as developer shows only app-dev, Sync button refused
-- [ ] WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS (from Group 1)
+- [x] WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS (from Group 1)
+- [ ] WSL: `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext` → no TLS prompt
