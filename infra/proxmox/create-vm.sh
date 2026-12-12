@@ -9,15 +9,15 @@
 set -euo pipefail
 
 TEMPLATE_ID=9000
-VMID=500
-NAME=minikube
+VMID=600
+NAME=gitops-galaxy
 CORES=16
 MEMORY_MB=131072           # 128 GB: room above the 90% memory alert line
 DISK_SIZE=40G              # the pool has ~48 GB in total
 VM_IP=192.168.0.122        # must be OUTSIDE the router's DHCP range
 GATEWAY=192.168.0.1
 CI_USER=devops
-SSH_KEY=/root/cluster-chronicles.pub
+SSH_KEY=/root/gitops-galaxy.pub
 
 # --- Safety checks -------------------------------------------------------------
 [[ -f "$SSH_KEY" ]] || { echo "ERROR: $SSH_KEY not found - copy the public key first"; exit 1; }
