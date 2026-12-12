@@ -422,6 +422,13 @@ Sources: docs/user-guide/helm.md and the hook code in
   `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext`.
   The TLS test then finds plain HTTP, and `--plaintext` needs no prompt.
   Changed everywhere the command is printed or documented.
+- **Problem (live test):** argocd-status.sh failed "app-dev runs the newest
+  commit of main" when run seconds after a push: ArgoCD polls Gitea only
+  every ~30 s, so app-dev was still on the previous commit.
+  **Fix:** if the revisions differ, the script asks ArgoCD for a refresh
+  (`argocd.argoproj.io/refresh=normal` annotation) and waits up to 40 s for
+  app-dev to be Synced at the new commit. When they already match, the check
+  stays instant.
 
 ### Open points for later groups
 - Users `ci` (Jenkins) and `image-updater` with scoped tokens (Prompt 2).
@@ -461,16 +468,17 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] (after Group 2) WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS
 
 ### Group 2
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline)
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline)
 - [x] WSL: `ARGOCD_DEVELOPER_PASSWORD` filled in security/secrets/secrets.env
 - [x] WSL: `bash scripts/deploy-all.sh` → every Application Synced/Healthy (all 6 incl. root, 2026-12-12)
-- [ ] WSL: `kubectl get networkpolicy -n argocd` → none; `kubectl get pods -n argocd` → all Running
+- [x] WSL: `kubectl get networkpolicy -n argocd` → none; `kubectl get pods -n argocd` → all Running
 - [x] WSL: admin login with the initial password, `argocd repo list` → Successful
 - [x] WSL: `bash scripts/demo/argocd-status.sh` (logged in as developer) → RESULT: PASS, `argocd app list` shows only app-dev
-- [ ] WSL: re-run argocd-status.sh after the fix (new check: developer sees only project gitops-galaxy)
+- [x] WSL: re-run argocd-status.sh after the fix (new check: developer sees only project gitops-galaxy)
+- [ ] WSL: argocd-status.sh right after a push → waits for the refresh, RESULT: PASS
 - [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS
-- [ ] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS (first run: 1 FAIL, fixed - see Problem / Fix)
+- [x] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS, 23 s (first run: 1 FAIL, fixed - see Problem / Fix)
 - [x] WSL: `bash scripts/demo/argocd-prune-last.sh --push` → RESULT: PASS (new CM 3 s, rollout 21 s, old CM pruned 22 s)
 - [ ] Browser: http://argocd.192.168.0.122.nip.io/ as developer shows only app-dev, Sync button refused
 - [x] WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS (from Group 1)
-- [ ] WSL: `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext` → no TLS prompt
+- [x] WSL: `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext` → no TLS prompt

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # argocd-status.sh - review demo: ArgoCD is installed, reachable and manages everything.
 #
-# Runs on the WSL laptop (kubectl connected to the cluster), read-only:
+# Runs on the WSL laptop (kubectl connected to the cluster). Read-only, except
+# one refresh request to ArgoCD if a brand-new commit is not fetched yet:
 #   argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username developer
 #   bash scripts/demo/argocd-status.sh
 # Run it as developer: "argocd app list" must then show only Applications of
@@ -15,8 +16,10 @@
 #     only those of project gitops-galaxy
 #   - every Application is Synced and Healthy (kubectl sees all of them)
 #   - ArgoCD can read the Gitea repository: app-dev is synced to the newest
-#     commit of main, and no Application reports a ComparisonError
-# Finishes in a few seconds.
+#     commit of main, and no Application reports a ComparisonError. Right
+#     after a push ArgoCD may not have polled Gitea yet: the script then
+#     requests a refresh of app-dev and waits up to 40 s for it
+# Finishes in a few seconds (up to ~45 s right after a push).
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -26,6 +29,7 @@ NS=argocd
 UI="http://argocd.192.168.0.122.nip.io"
 REPO="https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git"
 APPS=(cluster-base cnpg-operator database app-dev jenkins)
+REFRESH_WAIT=40     # max seconds to wait for ArgoCD to fetch a brand-new commit
 
 step "Web UI through the Ingress: $UI"
 code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$UI/" || true)"
@@ -81,6 +85,20 @@ synced="$(jq -r '.items[] | select(.metadata.name == "app-dev") | .status.sync.r
 latest="$(timeout 10 git ls-remote "$REPO" refs/heads/main 2>/dev/null | cut -f1 || true)"
 echo "app-dev synced to : ${synced:-none}"
 echo "main on Gitea     : ${latest:-unknown (git ls-remote failed - check your Gitea login)}"
+# Right after a push, ArgoCD may not have polled Gitea yet (every ~30 s).
+# Then ask it to look now (refresh) and wait for it, instead of failing.
+if [[ -n "$latest" && "$synced" != "$latest" ]]; then
+  echo "Revisions differ: a new commit that ArgoCD has not fetched yet. Asking for a refresh:"
+  run kubectl annotate application app-dev -n "$NS" argocd.argoproj.io/refresh=normal --overwrite
+  for ((i = 1; i <= REFRESH_WAIT; i++)); do
+    sleep 1
+    state="$(kubectl get application app-dev -n "$NS" -o jsonpath='{.status.sync.revision} {.status.sync.status}')"
+    synced="${state%% *}"
+    printf '  %2d s  app-dev revision %s  %s\n' "$i" "${synced:0:7}" "${state##* }"
+    [[ "$state" == "$latest Synced" ]] && break
+  done
+  echo "app-dev synced to : $synced"
+fi
 same_commit() { [[ -n "$1" && "$1" == "$2" ]]; }
 verify "app-dev runs the newest commit of main" same_commit "$latest" "$synced"
 
