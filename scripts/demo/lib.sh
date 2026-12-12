@@ -64,6 +64,19 @@ verify() {
   if "$@"; then check 0 "$desc"; else check 1 "$desc"; fi
 }
 
+# newest_pod <namespace> <label-selector>: name of the newest pod that is not
+# shutting down. Right after a rollout an old pod can still be terminating;
+# reading from it would show old values.
+newest_pod() {
+  kubectl get pods -n "$1" -l "$2" --sort-by=.metadata.creationTimestamp \
+    -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.deletionTimestamp}{"\n"}{end}' \
+    | awk 'NF == 1 {name = $1} END {print name}'
+}
+
+# page_versions <url>: the "Frontend X · Backend Y" line of the app page -
+# what a user really gets through the Ingress. Empty if the page is not reachable.
+page_versions() { curl -s -m 5 "$1" | grep -o 'Frontend [^<]*' | head -1 | sed 's/[[:space:]]*$//' || true; }
+
 # need <tool> ...: stop early with a clear message if a CLI tool is missing.
 need() {
   local tool

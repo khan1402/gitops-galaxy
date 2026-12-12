@@ -6,12 +6,27 @@
 # headers for why).
 environment: helm-demo
 
+# Faster rollouts so every demo fits in 60 s. Still zero downtime:
+# maxUnavailable stays 0, so an old pod is removed only after a new one is
+# Ready. maxSurge 2 replaces both frontend pods at the same time instead of
+# one after the other. The pod quota (12) has room for it.
+rollingUpdate:
+  maxSurge: 2
+  maxUnavailable: 0
+
 backend:
   image:
     tag: "1.0.0"
+  # Check readiness every 2 s instead of 5 s: a new pod gets traffic sooner.
+  # Only periodSeconds changes; the rest of the probe comes from values.yaml.
+  readinessProbe:
+    periodSeconds: 2
+
 frontend:
   image:
     tag: "1.0.0"
+  readinessProbe:
+    periodSeconds: 2
   autoscaling:
     maxReplicas: 3
 

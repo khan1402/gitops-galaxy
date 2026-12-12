@@ -251,6 +251,30 @@ Sources: docs/user-guide/helm.md and the hook code in
   public datreeio CRDs-catalog (`-schema-location`). The
   CustomResourceDefinition objects themselves are skipped.
 
+- **Problem (live test):** helm-rollback.sh built the broken revision with
+  `-f helm-demo-values.yaml`. After helm-values-demo.sh (stable = 0.9.0) the
+  broken revision also reset the version to 1.0.0 and dropped the demo
+  env/resources. The frontend rolled to 1.0.0 during the "failure", and the
+  "users still get the OLD version" line showed 1.0.0, which was misleading.
+  **Fix:** the broken revision uses `--reuse-values --set backend.readinessProbe.httpGet.path=...`,
+  so it is the stable revision plus ONE change. The script prints the
+  manifest diff between the two revisions, and a check requires that every
+  changed line is the probe path. The page and images during the failure
+  are compared with the ones recorded at the stable revision.
+- **Problem (live test):** the rollback demo listed Unhealthy events of older
+  pods too.
+  **Fix:** it now shows only the events of the new broken pod
+  (`--field-selector involvedObject.name=<pod>,reason=Unhealthy`) and
+  checks that this pod was never Ready.
+- **Problem (live test):** helm-values-demo.sh took exactly 60 s on the
+  second run: two full rollouts, frontend pods replaced one after the other,
+  readiness checked every 5 s, and every live value read twice.
+  **Fix:** the reset step is skipped when the live objects already show the
+  base values. In helm-demo only (helm-demo-values.yaml): `maxSurge: 2`
+  (both frontend pods replaced at once, still `maxUnavailable: 0`) and
+  readiness every 2 s. Each live value is read once (read_state) and the
+  checks reuse it.
+
 ### Open points for later groups
 - The CNPG operator CRDs are 1.3 MB. Client-side apply stores the whole
   object in an annotation (max 256 KB), so the ArgoCD Application
