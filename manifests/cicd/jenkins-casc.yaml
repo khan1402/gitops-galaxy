@@ -1,5 +1,7 @@
 # jenkins-casc.yaml - Jenkins configured fully as code (ConfigMap).
 #
+# Applied by the ArgoCD Application "jenkins" (argocd/apps/).
+#
 # plugins.txt : installed by the "install-plugins" init container
 # casc.yaml   : read by the Configuration-as-Code plugin on EVERY start.
 #               Changes made by clicking in the UI are overwritten on restart.
@@ -16,7 +18,7 @@ metadata:
   namespace: cicd
   labels:
     app.kubernetes.io/name: jenkins
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 data:
   plugins.txt: |
     # Dependencies are resolved and downloaded automatically.
@@ -34,7 +36,7 @@ data:
 
   casc.yaml: |
     jenkins:
-      systemMessage: "cluster-chronicles CI/CD - configured as code (JCasC). UI changes are overwritten on restart."
+      systemMessage: "gitops-galaxy CI/CD - configured as code (JCasC). UI changes are overwritten on restart."
       # The controller runs NO builds itself: every build gets its own pod.
       numExecutors: 0
       mode: EXCLUSIVE
@@ -84,8 +86,8 @@ data:
     # The job itself (Job DSL). Its steps live in the Jenkinsfile in Git.
     jobs:
       - script: |
-          pipelineJob('cluster-chronicles') {
-            description('Tests, builds (Kaniko), scans (Trivy) and deploys the app to Kubernetes. Checks Gitea for new commits every minute.')
+          pipelineJob('gitops-galaxy') {
+            description('Tests, builds (Kaniko) and scans (Trivy) the app. Checks Gitea for new commits every minute.')
             properties {
               pipelineTriggers {
                 triggers {
@@ -100,7 +102,7 @@ data:
                 scm {
                   git {
                     remote {
-                      url('https://gitea.kood.tech/zeeshankhan/cluster-chronicles.git')
+                      url('https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git')
                       credentials('gitea')
                     }
                     branch('*/main')

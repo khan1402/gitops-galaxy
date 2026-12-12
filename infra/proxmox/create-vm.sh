@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# create-vm.sh - create the "minikube" VM on Proxmox from template 9000.
+# create-vm.sh - create VM 600 "gitops-galaxy" on Proxmox from template 9000.
 #
-# Runs ON the Proxmox host (copied there with scp, see the run steps):
+# Runs ON the Proxmox host (Proxmox Shell, or copied there with scp):
 #   bash /root/create-vm.sh
 #
-# Needs the laptop's public key at /root/cluster-chronicles.pub on the host.
+# Needs the laptop's public key at /root/gitops-galaxy.pub on the host.
 # Safe to run again: it stops if the VM already exists.
+#
+# After this script: wait until cloud-init has finished on the VM, then run
+# scripts/setup-cluster.sh on it (see docs/build-log.md, Group 0).
 set -euo pipefail
 
 TEMPLATE_ID=9000
 VMID=600
 NAME=gitops-galaxy
 CORES=16
-MEMORY_MB=131072           # 128 GB: room above the 90% memory alert line
+MEMORY_MB=131072           # 128 GB: Minikube gets 124 GB, 4 GB stay for the VM's own OS
 DISK_SIZE=40G              # the pool has ~48 GB in total
 VM_IP=192.168.0.122        # must be OUTSIDE the router's DHCP range
 GATEWAY=192.168.0.1
@@ -43,7 +46,8 @@ DISK="$(qm config "$VMID" | grep -E '^(scsi|virtio|sata)[0-9]+:' | grep -v cloud
 SPEC="$(qm config "$VMID" | grep -E "^${DISK}:" | sed -E "s/^${DISK}: //; s/,size=[^,]*//")"
 
 # cpu host   : the VM sees the real Xeon CPU features (faster than the default)
-# balloon 0  : fixed memory - Kubernetes and Elasticsearch expect RAM not to shrink
+# balloon 0  : fixed memory - the kubelet plans pods with the RAM it saw at start,
+#              so the RAM must not shrink later
 # onboot 1   : the VM starts by itself when the server is powered on
 echo "==> CPU, memory, user, SSH key, network"
 qm set "$VMID" \
@@ -74,5 +78,5 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 
-echo "WARNING: no SSH after 5 minutes - open the VM console in Proxmox (VM 500 -> Console)"
+echo "WARNING: no SSH after 5 minutes - open the VM console in Proxmox (VM ${VMID} -> Console)"
 exit 1

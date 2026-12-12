@@ -1,43 +1,26 @@
-# ingress.yaml - external access to the cluster (the "front door").
+# ingress.yaml - browser access to the platform tools (the "front door").
 #
-# Browser -> VM port 80 -> ingress-nginx controller -> Service -> pod
+# Applied by the ArgoCD Application "cluster-base" (it needs the argocd
+# namespace, which exists only after scripts/install-argocd.sh).
 #
-#   http://192.168.0.122/                        the app (no hostname = default rule)
-#   http://jenkins.192.168.0.122.nip.io/         Jenkins
-#   http://grafana.192.168.0.122.nip.io/         Grafana
-#   http://prometheus.192.168.0.122.nip.io/      Prometheus (targets, alerts)
-#   http://alertmanager.192.168.0.122.nip.io/    Alertmanager (active alerts, silences)
-#   http://kibana.192.168.0.122.nip.io/          Kibana (Part B - answers 503 until Kibana runs)
+# Browser -> VM port 80 -> nginx stream (galaxy-vm) -> ingress-nginx -> Service -> pod
+#
+#   http://jenkins.192.168.0.122.nip.io/   Jenkins
+#   http://argocd.192.168.0.122.nip.io/    ArgoCD UI, and the argocd CLI:
+#                                          argocd login argocd.192.168.0.122.nip.io --grpc-web --plaintext
+#
+# The app's own Ingress is part of the Helm chart (charts/gitops-galaxy),
+# one per environment, so it is not in this file.
 #
 # nip.io is a public DNS service: <anything>.192.168.0.122.nip.io resolves to
 # 192.168.0.122, so no hosts file needs editing.
 #
-# An Ingress can only point to Services in its OWN namespace, so each part of
-# the system gets its own Ingress object below, in its own namespace.
+# An Ingress can only point to Services in its OWN namespace, so each tool
+# gets its own Ingress object below, in its own namespace.
 #
-# Prometheus and Alertmanager have no login of their own. They are reachable
-# only from the home network (192.168.0.x), never from the internet.
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: app
-  namespace: app
-  labels:
-    app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: cluster-chronicles
-spec:
-  ingressClassName: nginx
-  rules:
-    - http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: frontend
-                port:
-                  name: http
----
+# Plain HTTP on purpose: everything is reachable only on the home network
+# (192.168.0.x). The ArgoCD server runs in "insecure" mode (no TLS of its own),
+# see argocd/install/values.yaml for the reasons.
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -45,7 +28,7 @@ metadata:
   namespace: cicd
   labels:
     app.kubernetes.io/name: jenkins
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 spec:
   ingressClassName: nginx
   rules:
@@ -63,62 +46,22 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
-  name: monitoring
-  namespace: monitoring
+  name: argocd-server
+  namespace: argocd
   labels:
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/name: argocd-server
+    app.kubernetes.io/part-of: gitops-galaxy
 spec:
   ingressClassName: nginx
   rules:
-    - host: grafana.192.168.0.122.nip.io
+    - host: argocd.192.168.0.122.nip.io
       http:
         paths:
           - path: /
             pathType: Prefix
             backend:
               service:
-                name: grafana
+                # Service created by the argo-cd Helm chart; port "http" = 80
+                name: argocd-server
                 port:
-                  number: 80
-    - host: prometheus.192.168.0.122.nip.io
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: kps-prometheus
-                port:
-                  number: 9090
-    - host: alertmanager.192.168.0.122.nip.io
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: kps-alertmanager
-                port:
-                  number: 9093
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: kibana
-  namespace: logging
-  labels:
-    app.kubernetes.io/name: kibana
-    app.kubernetes.io/part-of: cluster-chronicles
-spec:
-  ingressClassName: nginx
-  rules:
-    - host: kibana.192.168.0.122.nip.io
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: kibana
-                port:
-                  number: 5601
+                  name: http

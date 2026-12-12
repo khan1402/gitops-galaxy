@@ -1,11 +1,17 @@
 # pvc.yaml - Jenkins asks for its disk.
-#5Gi gibabytes, gb is gigabytes
+#
+# Applied by the ArgoCD Application "jenkins" (argocd/apps/).
+#
 # A PersistentVolumeClaim is a REQUEST for storage. Kubernetes binds it to a
 # matching PV - here the "jenkins-home" PV from manifests/storage/, found by
 # its label. Jobs, build history and plugins live there and survive pod restarts.
 #
 # ReadWriteOnce: one node mounts it read-write. Jenkins is a single process
 # that must never share its home folder with a second copy of itself.
+#
+# Prune=false,Delete=false: ArgoCD never deletes this claim. A deleted claim
+# leaves its "Retain" PV in state Released, and the PV cannot be bound again
+# without manual cleanup.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -13,13 +19,15 @@ metadata:
   namespace: cicd
   labels:
     app.kubernetes.io/name: jenkins
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   storageClassName: manual
   accessModes: [ReadWriteOnce]
   resources:
     requests:
-      storage: 5Gi
+      storage: 5Gi                # 5 GiB (gibibytes, 1024-based)
   selector:
     matchLabels:
-      storage.cluster-chronicles/for: jenkins
+      storage.gitops-galaxy/for: jenkins

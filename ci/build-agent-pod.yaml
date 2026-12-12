@@ -11,9 +11,9 @@ kind: Pod
 metadata:
   labels:
     app.kubernetes.io/name: jenkins-agent
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 spec:
-  serviceAccountName: jenkins-deployer      # may update the app (rbac.yaml)
+  serviceAccountName: jenkins-agent         # no Kubernetes API rights (rbac.yaml)
   enableServiceLinks: false
   securityContext:
     seccompProfile:

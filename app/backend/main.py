@@ -5,8 +5,8 @@ collect_all() and serves it over HTTP.
 
 Endpoints:
   /api/metrics  system facts as JSON (read by the frontend)
-  /health       "am I alive?" (used by Ansible and the CI pipeline)
-  /metrics      Prometheus metrics in text format (scraped by Prometheus)
+  /health       "am I alive?" (used by the Kubernetes probes and the Helm test)
+  /metrics      metrics in Prometheus text format (not scraped in this project)
 """
 import os
 import time
@@ -36,8 +36,8 @@ app = FastAPI()
 Instrumentator(excluded_handlers=["^/metrics$", "^/health$"]).instrument(app).expose(app, include_in_schema=False)
 
 # Custom application metric: how long collecting the system facts takes.
-# A histogram counts the calls AND sorts them into time buckets, so Grafana
-# can show both "calls per second" and "95% of calls were faster than X".
+# A histogram counts the calls AND sorts them into time buckets, so a
+# monitoring tool can show both "calls per second" and "95% of calls were faster than X".
 METRICS_COLLECT_SECONDS = Histogram(
     "metrics_collect_seconds",
     "Time spent collecting system facts (CPU, memory, OS) for /api/metrics",
@@ -78,5 +78,5 @@ def read_metrics():
 
 @app.get("/health")
 def health():
-    """Cheap 'am I alive?' check used by Ansible after each deploy."""
+    """Cheap 'am I alive?' check used by the Kubernetes probes and the Helm test."""
     return {"status": "ok", "version": APP_VERSION}

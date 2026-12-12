@@ -1,0 +1,27 @@
+# .yamllint.yaml - yamllint settings for this repo.
+#
+# Runs on the WSL laptop (offline check, also used by scripts/validate.sh):
+#   yamllint .
+#
+# Based on the "default" rules, relaxed where Kubernetes YAML differs:
+# long lines are allowed (URLs, commands in comments), "---" at the top of a
+# file is optional, and flow maps like { cpu: 100m } may have inner spaces.
+extends: default
+
+ignore: |
+  # Helm templates contain Go template code, so they are not plain YAML.
+  # They are checked with "helm lint" and "helm template | kubeconform".
+  charts/*/templates/
+
+rules:
+  line-length:
+    max: 140
+    level: warning
+  document-start: disable
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  braces:
+    max-spaces-inside: 1
+  truthy:
+    check-keys: false

@@ -1,101 +1,43 @@
-# persistent-volumes.yaml - pieces of disk for the components that must keep data.
+# persistent-volumes.yaml - the fixed piece of disk for Jenkins.
 #
-# PVs are cluster-wide (no namespace). The claims (PVCs) that use them are
-# created in Groups 2 and 3, and find "their" PV through the label
-# storage.cluster-chronicles/for.
+# Applied once by scripts/deploy-all.sh, then managed by the ArgoCD
+# Application "cluster-base". PVs are cluster-wide (no namespace).
+#
+# Only Jenkins uses a hand-made PV. The database does NOT: CloudNativePG asks
+# for its volume through a PVC on Minikube's default StorageClass "standard"
+# (dynamic provisioning). That class creates the volume automatically when the
+# PVC appears, sized exactly as requested (2Gi), and deletes it with the PVC.
+# The operator creates and names its PVCs itself, so a hand-made PV would
+# have to be matched to a name chosen by the operator - dynamic provisioning
+# avoids that.
+#
+# Jenkins keeps a hand-made PV with "Retain" so its home folder (jobs, build
+# history, plugin cache) survives even if the PVC is deleted.
 #
 # hostPath = a folder on the Minikube node. Minikube keeps /data across
 # restarts. hostPath is fine for a 1-node cluster; in production the disk
 # would come from a network storage system, so a pod could move to another node.
+# With hostPath, "capacity" is only used to match the PV to its claim - it does
+# NOT limit how much is written.
 #
-# NOTE: with hostPath, "capacity" is only used to match PVs to claims - it does
-# NOT limit how much is written. The real limits are the retention settings in
-# Prometheus and Elasticsearch (Group 3).
-#
-# ReadWriteOnce: each volume is mounted read-write by ONE node. Every one of
-# these components writes to its own volume, so nothing needs to share.
+# Prune=false,Delete=false: ArgoCD never deletes this PV, not when it is
+# removed from Git and not when the Application is deleted.
 apiVersion: v1
 kind: PersistentVolume
 metadata:
   name: jenkins-home
   labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    storage.cluster-chronicles/for: jenkins
+    app.kubernetes.io/part-of: gitops-galaxy
+    # The PVC in manifests/cicd/pvc.yaml finds this PV through this label.
+    storage.gitops-galaxy/for: jenkins
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 spec:
   storageClassName: manual
   capacity:
     storage: 5Gi
-  accessModes: [ReadWriteOnce]
+  accessModes: [ReadWriteOnce]      # mounted read-write by ONE node
   persistentVolumeReclaimPolicy: Retain
   hostPath:
     path: /data/jenkins
-    type: DirectoryOrCreate
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: prometheus-data
-  labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    storage.cluster-chronicles/for: prometheus
-spec:
-  storageClassName: manual
-  capacity:
-    storage: 5Gi
-  accessModes: [ReadWriteOnce]
-  persistentVolumeReclaimPolicy: Retain
-  hostPath:
-    path: /data/prometheus
-    type: DirectoryOrCreate
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: grafana-data
-  labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    storage.cluster-chronicles/for: grafana
-spec:
-  storageClassName: manual
-  capacity:
-    storage: 1Gi
-  accessModes: [ReadWriteOnce]
-  persistentVolumeReclaimPolicy: Retain
-  hostPath:
-    path: /data/grafana
-    type: DirectoryOrCreate
----
-# Two Elasticsearch nodes = two separate volumes (each node stores its own copy).
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: elasticsearch-data-0
-  labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    storage.cluster-chronicles/for: elasticsearch
-spec:
-  storageClassName: manual
-  capacity:
-    storage: 4Gi
-  accessModes: [ReadWriteOnce]
-  persistentVolumeReclaimPolicy: Retain
-  hostPath:
-    path: /data/elasticsearch-0
-    type: DirectoryOrCreate
----
-apiVersion: v1
-kind: PersistentVolume
-metadata:
-  name: elasticsearch-data-1
-  labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    storage.cluster-chronicles/for: elasticsearch
-spec:
-  storageClassName: manual
-  capacity:
-    storage: 4Gi
-  accessModes: [ReadWriteOnce]
-  persistentVolumeReclaimPolicy: Retain
-  hostPath:
-    path: /data/elasticsearch-1
     type: DirectoryOrCreate

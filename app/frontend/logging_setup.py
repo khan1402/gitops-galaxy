@@ -1,9 +1,9 @@
 """
 logging_setup.py — make every log line ONE JSON object.
 
-Why JSON: Filebeat ships the container's stdout to Logstash, and Logstash
-can read a JSON line field by field (level, path, status, ...) without
-fragile regex parsing. Kibana can then filter on those fields directly.
+Why JSON: "kubectl logs" shows the container's stdout, and a JSON line can
+be read field by field (level, path, status, ...) by any log tool, for
+example "kubectl logs ... | jq", without fragile regex parsing.
 
 """
 import logging
@@ -26,7 +26,7 @@ def setup_logging(service: str, version: str) -> logging.Logger:
     formatter = JsonFormatter(
         "%(asctime)s %(levelname)s %(name)s %(message)s",
         rename_fields={"asctime": "time", "levelname": "level", "name": "logger"},
-        # Added to EVERY line, so Kibana can tell services and VMs apart.
+        # Added to EVERY line, so a log tool can tell services and pods apart.
         static_fields={"service": service, "version": version, "host": socket.gethostname()},
     )
     handler = logging.StreamHandler(sys.stdout)

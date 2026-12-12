@@ -9,7 +9,7 @@ metadata:
   namespace: app
   labels:
     app.kubernetes.io/name: backend
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 spec:
   replicas: 1
   revisionHistoryLimit: 5          # old versions kept for "kubectl rollout undo"
@@ -27,7 +27,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: backend
-        app.kubernetes.io/part-of: cluster-chronicles
+        app.kubernetes.io/part-of: gitops-galaxy
     spec:
       # The app never talks to the Kubernetes API, so it gets no API token.
       automountServiceAccountToken: false
@@ -39,7 +39,7 @@ spec:
           type: RuntimeDefault       # blocks unusual Linux system calls
       containers:
         - name: backend
-          image: zeek14/chronicles-backend:initial
+          image: zeek14/galaxy-backend:initial
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

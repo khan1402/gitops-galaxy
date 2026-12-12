@@ -12,7 +12,7 @@ metadata:
   namespace: app
   labels:
     app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 data:
   # The backend Service's name. Short form works because both are in "app".
   BACKEND_URL: "http://backend:3000"

@@ -7,7 +7,7 @@ metadata:
   namespace: app
   labels:
     app.kubernetes.io/name: frontend
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 spec:
   replicas: 2
   revisionHistoryLimit: 5
@@ -24,7 +24,7 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: frontend
-        app.kubernetes.io/part-of: cluster-chronicles
+        app.kubernetes.io/part-of: gitops-galaxy
     spec:
       automountServiceAccountToken: false
       securityContext:
@@ -35,7 +35,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: frontend
-          image: zeek14/chronicles-frontend:initial
+          image: zeek14/galaxy-frontend:initial
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

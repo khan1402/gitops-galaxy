@@ -1,0 +1,251 @@
+# quotas.yaml - a ResourceQuota and a LimitRange for every workload namespace.
+#
+# Applied once by scripts/deploy-all.sh (kubectl apply), then managed by the
+# ArgoCD Application "cluster-base". The "argocd" namespace gets its own quota
+# from scripts/install-argocd.sh, because that namespace is not managed by ArgoCD.
+#
+# ResourceQuota = the TOTAL a namespace may use (sum over all its pods).
+#   A pod that would push the namespace over the quota is rejected, so one
+#   environment can never starve the others or the node.
+# LimitRange    = rules for EACH container:
+#   defaultRequest / default - filled in when a container sets no resources
+#                              (a quota on requests/limits rejects pods without
+#                              them, so the defaults keep such pods working)
+#   max                      - no single container may ask for more than this
+#
+# requests = what the scheduler reserves on the node. The SUM of all requests
+#            must fit on the one node: 14 CPU / 124 GiB (scripts/setup-cluster.sh).
+# limits   = the hard maximum per container. Limits may add up to more than
+#            the node has (overcommit): not every pod uses its limit at once.
+#
+# Sum of the request quotas: 3 x app (1.5 CPU) + helm-demo (1.5) + database (1)
+# + cicd (3) + argocd (1.5, install-argocd.sh) = 11.5 CPU of 14, leaving room
+# for kube-system and the ingress controller. CPU is the limit, not memory:
+# the request quotas add up to less than 20 GiB of 124 GiB.
+#
+# Disk is the tight resource on this VM: only "database" may create volumes
+# (PVCs), each at most 2Gi. The Jenkins volume in "cicd" is a fixed 5Gi PV.
+
+# --- App environments: app-dev, app-staging, app-prod, helm-demo --------------------
+# Worst case per namespace (numbers from the chart's values.yaml):
+#   frontend: 5 pods (HPA max) + 1 extra during a rolling update (maxSurge)
+#   backend : 2 pods + 1 during a rolling update
+#   1 Helm hook Job pod + 1 helm test pod
+#   = 11 pods. App containers: 100m / 128Mi requested, 500m / 256Mi limit.
+#   requests: 9 x 100m + 2 x 50m = 1.0 CPU,  9 x 128Mi + 2 x 64Mi = 1.25 GiB
+#   limits  : 9 x 500m + 2 x 200m = 4.9 CPU, 9 x 256Mi + 2 x 128Mi = 2.5 GiB
+# The quota adds a little headroom above that.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: app-dev
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: 1500m
+    requests.memory: 2Gi
+    limits.cpu: "5"
+    limits.memory: 3Gi
+    persistentvolumeclaims: "0"     # the app keeps no data
+    services.nodeports: "0"         # outside traffic only through the Ingress
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: app-dev
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 512Mi }
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: app-staging
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: 1500m
+    requests.memory: 2Gi
+    limits.cpu: "5"
+    limits.memory: 3Gi
+    persistentvolumeclaims: "0"
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: app-staging
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 512Mi }
+---
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: app-prod
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: 1500m
+    requests.memory: 2Gi
+    limits.cpu: "5"
+    limits.memory: 3Gi
+    persistentvolumeclaims: "0"
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: app-prod
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 512Mi }
+---
+# helm-demo runs ONE release of the same chart, so it gets the same numbers.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: helm-demo
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "12"
+    requests.cpu: 1500m
+    requests.memory: 2Gi
+    limits.cpu: "5"
+    limits.memory: 3Gi
+    persistentvolumeclaims: "0"
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: helm-demo
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 512Mi }
+---
+# --- database: CloudNativePG operator + 1 PostgreSQL instance -------------------------
+# Worst case (numbers from database/*-values.yaml, Group 1):
+#   operator        : 100m / 256Mi requested, 500m / 512Mi limit
+#   PostgreSQL pod  : 250m / 512Mi requested, 1 CPU / 1Gi limit
+#   bootstrap Job   : same as the PostgreSQL pod (runs only at first creation)
+#   test Job        : 50m / 64Mi requested, 200m / 128Mi limit
+#   requests: 0.65 CPU / ~1.3 GiB,  limits: 2.7 CPU / ~2.6 GiB
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: database
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "10"
+    requests.cpu: "1"
+    requests.memory: 2Gi
+    limits.cpu: "3"
+    limits.memory: 4Gi
+    # 1 data volume of 2Gi, plus room for one more during maintenance
+    persistentvolumeclaims: "2"
+    requests.storage: 4Gi
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: database
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 1Gi }
+    # Disk is the tight resource: no single volume larger than 2Gi.
+    - type: PersistentVolumeClaim
+      max: { storage: 2Gi }
+---
+# --- cicd: Jenkins controller + build pods --------------------------------------------
+# Worst case (numbers from manifests/cicd/statefulset.yaml and ci/build-agent-pod.yaml):
+#   Jenkins controller: 500m / 1Gi requested, 2 CPU / 2Gi limit
+#   one build pod     : 1.05 CPU / 1.4 GiB requested, 6.5 CPU / 5 GiB limit
+#                       (jnlp, tools, python, kaniko, trivy, k6 containers)
+#   up to 2 build pods at once (containerCapStr: "2" in jenkins-casc.yaml)
+#   requests: 2.6 CPU / 3.8 GiB,  limits: 15 CPU / 12 GiB
+# The build pod limits are high because Kaniko and Trivy need bursts of CPU
+# for a short time; requests stay small.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: cicd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "6"
+    requests.cpu: "3"
+    requests.memory: 5Gi
+    limits.cpu: "16"
+    limits.memory: 14Gi
+    persistentvolumeclaims: "1"     # only jenkins-home (fixed 5Gi PV)
+    requests.storage: 5Gi
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: cicd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 500m, memory: 256Mi }
+      max: { cpu: "2", memory: 2Gi }      # the largest: Jenkins and Kaniko

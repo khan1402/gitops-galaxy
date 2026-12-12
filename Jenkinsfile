@@ -1,4 +1,4 @@
-// Jenkinsfile - cluster-chronicles CI/CD pipeline, running INSIDE Kubernetes.
+// Jenkinsfile - gitops-galaxy CI/CD pipeline, running INSIDE Kubernetes.
 //
 // Every build runs in its own pod (ci/build-agent-pod.yaml), deleted afterwards.
 // Jenkins checks Gitea every minute. For every new commit:
@@ -31,7 +31,7 @@ pipeline {
 
     environment {
         DOCKERHUB_USER  = 'zeek14'
-        IMAGE_PREFIX    = 'chronicles'
+        IMAGE_PREFIX    = 'galaxy'
         APP_NAMESPACE   = 'app'
         // The Ingress controller's Service: the same path users take (Ingress -> frontend -> backend)
         LB_URL          = 'http://ingress-nginx-controller.ingress-nginx.svc.cluster.local/'

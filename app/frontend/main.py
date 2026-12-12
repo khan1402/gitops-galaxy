@@ -3,9 +3,9 @@ main.py — FastAPI web layer for the frontend.
 Calls the backend's /api/metrics endpoint and renders the result as HTML.
 
 Endpoints:
-  /         the web page (what users see through the load balancer)
-  /health   "am I alive?" (used by Ansible and the CI pipeline)
-  /metrics  Prometheus metrics in text format (scraped by Prometheus)
+  /         the web page (what users see through the Ingress)
+  /health   "am I alive?" (used by the Kubernetes probes and the Helm test)
+  /metrics  metrics in Prometheus text format (not scraped in this project)
 """
 import os
 import socket
@@ -75,7 +75,7 @@ async def log_requests(request: Request, call_next):
 # --- Endpoints ------------------------------------------------------------------
 @app.get("/health")
 def health():
-    """Cheap 'am I alive?' check used by Ansible after each deploy."""
+    """Cheap 'am I alive?' check used by the Kubernetes probes and the Helm test."""
     return {"status": "ok", "version": APP_VERSION}
 
 

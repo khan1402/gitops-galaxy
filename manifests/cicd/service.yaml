@@ -1,5 +1,7 @@
 # service.yaml - stable address for the Jenkins controller.
 #
+# Applied by the ArgoCD Application "jenkins" (argocd/apps/).
+#
 # Used by:
 #   - the Ingress (browser -> Jenkins UI)
 #   - build pods connecting back to Jenkins (WebSocket on the same port 8080)
@@ -11,7 +13,7 @@ metadata:
   namespace: cicd
   labels:
     app.kubernetes.io/name: jenkins
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
 spec:
   type: ClusterIP
   selector:

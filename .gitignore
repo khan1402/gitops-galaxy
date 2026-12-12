@@ -1,15 +1,26 @@
-# Python
+# .gitignore - files Git must never track in this repo.
+
+# Python caches and local virtualenvs (pytest, ruff, CI reports)
 __pycache__/
 *.pyc
+.pytest_cache/
+.ruff_cache/
+.venv/
 reports/
 
 # Kubernetes access - a kubeconfig is a full key to the cluster, never commit it
 kubeconfig
 *.kubeconfig
 
-# Real secret values - only secrets.env.example is committed
+# Real secret values - only secrets.env.example is committed.
+# Any *.env in security/secrets/ is a real secrets file.
 security/secrets/secrets.env
+security/secrets/*.env
 .env
+
+# Helm: packaged charts and downloaded chart dependencies are build output
+*.tgz
+charts/*/charts/
 
 # Editor / OS
 .DS_Store

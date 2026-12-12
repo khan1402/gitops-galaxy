@@ -47,15 +47,16 @@ print(json.dumps({
             {"title": "Version", "value": env("IMAGE_TAG", "-") or "-", "short": True},
             {"title": env("NOTIFY_COMMIT_LABEL", "Commit"), "value": esc(env("NOTIFY_COMMIT", "")), "short": False},
         ],
-        "footer": "Jenkins - Cluster Chronicles",
+        "footer": "Jenkins - GitOps Galaxy",
     }],
 }))
 PY
 )"
 
 # --retry: a short network or DNS hiccup gets 3 more tries, 5 s apart.
-if curl -sS -m 10 --retry 3 --retry-delay 5 --retry-all-errors -o /dev/null -w '%{http_code}' -X POST \
-     -H 'Content-Type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL" | grep -q '^200$'; then
+code="$(curl -sS -m 10 --retry 3 --retry-delay 5 --retry-all-errors -o /dev/null -w '%{http_code}' -X POST \
+     -H 'Content-Type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL" || true)"
+if [[ "$code" == "200" ]]; then
   echo "Slack notification sent: ${NOTIFY_STATUS:-}"
 else
   echo "Slack notification FAILED (ignored - the build result is not affected)"

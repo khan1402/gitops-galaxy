@@ -1,18 +1,43 @@
 # namespaces.yaml - one namespace per part of the system.
 #
-# Each namespace also gets a Pod Security level. Kubernetes REJECTS any pod
-# that breaks the "enforce" level, and prints a warning for the "warn" level.
+# Applied once by scripts/deploy-all.sh (kubectl apply), then managed by the
+# ArgoCD Application "cluster-base" (argocd/apps/), which adopts them.
+#
+#   database     CloudNativePG operator + the PostgreSQL cluster
+#   cicd         Jenkins + its build pods
+#   app-dev      the app, development environment
+#   app-staging  the app, staging environment
+#   app-prod     the app, production environment
+#   helm-demo    manual Helm demos (install / upgrade / rollback / test) -
+#                the only app namespace that is NOT deployed by ArgoCD
+#
+# NOT here: "argocd". scripts/install-argocd.sh creates it, because ArgoCD
+# must never manage the namespace it runs in (a bad sync or a deleted
+# Application could otherwise delete ArgoCD itself).
+#
+# Safety annotation on every namespace:
+#   argocd.argoproj.io/sync-options: Prune=false,Delete=false
+#   Prune=false  - removing a namespace from Git never deletes it in the cluster
+#   Delete=false - deleting the "cluster-base" Application keeps the namespace
+# Deleting a namespace deletes EVERYTHING inside it (including the database
+# volume), so this must always be a manual, deliberate step.
+#
+# Pod Security level per namespace. Kubernetes REJECTS any pod that breaks the
+# "enforce" level, and prints a warning for the "warn" level.
 #   restricted - strictest: non-root, no capabilities, no privilege escalation
 #   baseline   - blocks the dangerous things (host network, host files, privileged)
-#   privileged - no limits (needed by agents that read the node itself)
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: app
+  name: database
   labels:
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
+    # CloudNativePG runs PostgreSQL as a non-root user with no extra rights,
+    # so the strictest level works here.
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 ---
 # Jenkins + build pods. Kaniko must run as root to build images, so
 # "restricted" is impossible here; "baseline" still blocks host access.
@@ -21,29 +46,56 @@ kind: Namespace
 metadata:
   name: cicd
   labels:
-    app.kubernetes.io/part-of: cluster-chronicles
+    app.kubernetes.io/part-of: gitops-galaxy
     pod-security.kubernetes.io/enforce: baseline
     pod-security.kubernetes.io/enforce-version: latest
     pod-security.kubernetes.io/warn: restricted
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 ---
-# Prometheus, Grafana, Alertmanager. node-exporter reads the node's own
-# /proc and /sys and uses the host network, which needs "privileged".
+# The three app environments are identical on purpose: same security level,
+# same quota (quotas.yaml). Only the Helm values file differs per environment.
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: monitoring
+  name: app-dev
   labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    pod-security.kubernetes.io/enforce: privileged
-    pod-security.kubernetes.io/warn: baseline
+    app.kubernetes.io/part-of: gitops-galaxy
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
 ---
-# Elasticsearch, Kibana, Fluent Bit. Fluent Bit reads log files straight
-# from the node (hostPath), which needs "privileged".
 apiVersion: v1
 kind: Namespace
 metadata:
-  name: logging
+  name: app-staging
   labels:
-    app.kubernetes.io/part-of: cluster-chronicles
-    pod-security.kubernetes.io/enforce: privileged
-    pod-security.kubernetes.io/warn: baseline
+    app.kubernetes.io/part-of: gitops-galaxy
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: app-prod
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+# The same chart as the app environments, installed with the plain helm CLI.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: helm-demo
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
