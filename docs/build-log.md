@@ -340,7 +340,8 @@ Sources: docs/user-guide/helm.md and the hook code in
   within ~35 s. Drift in the cluster is seen at once (watch), and self-heal
   retries back off at most 30 s instead of 300 s.
 - **Least privilege per AppProject**: each project lists only the source
-  repos, namespaces and kinds its Applications render (checked against
+  repos, namespaces and kinds its Applications render (plus Pod/ReplicaSet,
+  added in Group 3 - see there) (checked against
   `helm template` output by validate.sh, step 5). Pods/PVCs/Secrets created by
   the CNPG operator are not ArgoCD's, so they are not listed.
 - **No resources finalizer on any Application**: deleting an Application only
@@ -533,6 +534,39 @@ Sources: docs/user-guide/helm.md and the hook code in
   local main is behind.
   **Fix:** the patch demo prints "run git pull before your next commit".
 
+- **Problem (live test):** the updater checked every 30 s but never updated:
+  `applications=1 images_considered=0 images_skipped=2 images_updated=0`;
+  1.0.1 on Docker Hub was never picked up. image-updater-ignore.sh still
+  passed, because "nothing updated" was its only check.
+  **Analysis (v1.5.1 source):** `images_considered=0` with `images_skipped=2`
+  has exactly one cause in `pkg/argocd/update.go` (`UpdateApplication`): for
+  each configured image, `ContainsImage` (registry-scanner `image.go`)
+  finds no LIVE image with the same registry + name in the Application's
+  `status.summary.images`; it is skipped with a debug-level message
+  "seems not to be live in this application". The tag constraint, allowTags,
+  the semver strategy and the registry are never reached. The Helm source
+  type is fine (otherwise the app would be skipped, not its images).
+  **Cause (live + ArgoCD v3.6.6 source):** `status.summary.images` was empty
+  on EVERY Application. ArgoCD fills it only from Pod nodes of the resource
+  tree (`controller/cache/info.go`, `populatePodInfo`), and it adds a child
+  (ReplicaSet, Pod) to the tree only if the Application's AppProject permits
+  that kind (`controller/appcontroller.go`, `getResourceTree`:
+  `proj.IsResourcePermitted(...)`, `if !permitted { return false }`). Our
+  least-privilege projects (Group 2) listed only the kinds in Git, so every
+  tree stopped at the Deployment/StatefulSet/Cluster: no pods in the UI, no
+  images for the Image Updater. Nothing in argocd/install/values.yaml was
+  involved (exclusions, tracking and controller settings checked).
+  **Fix:** `Pod` (and `ReplicaSet` where Deployments run) added to the
+  projects gitops-galaxy, platform, cicd and image-updater, with a comment
+  why. Applied through Git: the root app syncs the AppProjects; no ArgoCD
+  reinstall. Trade-off: an Application in these projects could now also
+  deploy a bare Pod/ReplicaSet from Git - acceptable, the sources stay
+  limited to this repo and the pinned charts. Demos hardened: image-updater-ignore.sh now FAILS
+  unless `images_considered=2` (the updater really compared both images);
+  image-updater-status.sh checks the same and waits up to 60 s for the
+  Deployment and up to 45 s for the first check cycle; image-updater-patch.sh
+  prints the last result line when no commit arrives.
+
 ### Open points for Group 4
 - The pipeline adds a rolled-back version to `ignoreTags` in
   argocd/image-updater/app-dev.yaml; the next free patch already skips it.
@@ -583,9 +617,11 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [ ] WSL: `bash scripts/install-tools.sh` → crane v0.22.1 installed, PATH check `OK`
 - [ ] WSL: `IMAGE_UPDATER_GIT_USERNAME` / `IMAGE_UPDATER_GIT_TOKEN` (Gitea token, repository read+write) in secrets.env, `bash scripts/create-secrets.sh` → argocd/image-updater-git created
 - [ ] WSL: `bash scripts/install-argocd.sh` → account image-updater + RBAC applied (helm upgrade)
-- [ ] WSL: after the commit is pushed: Application image-updater Synced/Healthy, app-dev still Synced/Healthy on 1.0.0
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS
-- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (incl. image-updater cases)
+- [x] WSL: after the commit is pushed: Application image-updater deployed
+- [ ] WSL: after the AppProject fix, `status.summary.images` lists the images on every workload Application (not `<none>`)
+- [ ] WSL: Image Updater considers both images (`images_considered=2` in the log) - first run: 0 (see Problem / Fix)
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS
+- [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (28 cases incl. image-updater)
 - [ ] WSL: `bash scripts/demo/image-updater-status.sh` → RESULT: PASS
 - [ ] WSL: `bash scripts/demo/image-updater-patch.sh` → RESULT: PASS (time: ...)
 - [ ] WSL: `bash scripts/demo/image-updater-ignore.sh` → RESULT: PASS (time: ...)

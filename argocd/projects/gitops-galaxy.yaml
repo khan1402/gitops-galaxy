@@ -38,5 +38,14 @@ spec:
     - { group: autoscaling, kind: HorizontalPodAutoscaler }
     - { group: networking.k8s.io, kind: Ingress }
     - { group: batch, kind: Job }    # release-check (Helm post-upgrade hook = ArgoCD PostSync)
-  # Not listed: Pod. The chart's "helm test" Pod is a Helm hook of type
-  # "test"; ArgoCD never applies test hooks (no sync phase), so it is not needed.
+    # Pod (+ ReplicaSet): the pods are never in Git - Kubernetes creates them
+    # from the Deployments/Jobs. They must still be allowed here: ArgoCD v3.6.6
+    # adds a child resource to the Application's resource tree only if the
+    # project permits its kind (controller/appcontroller.go, getResourceTree).
+    # Without them the tree stops at the Deployment: no pods in the UI, and
+    # status.summary.images stays empty - which the Image Updater uses to see
+    # which images an Application runs.
+    # (The chart's "helm test" Pod is still never applied by ArgoCD: Helm test
+    # hooks have no sync phase.)
+    - { group: apps, kind: ReplicaSet }
+    - { group: "", kind: Pod }

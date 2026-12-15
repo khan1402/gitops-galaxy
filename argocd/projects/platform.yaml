@@ -42,9 +42,10 @@ spec:
       kind: MutatingWebhookConfiguration   # defaults filled into Cluster objects
     - group: admissionregistration.k8s.io
       kind: ValidatingWebhookConfiguration # wrong Cluster objects are rejected
-  # Namespaced kinds of both charts + database/test-job.yaml. Pods, PVCs,
-  # Secrets and Services of the PostgreSQL instance are created by the
-  # OPERATOR, not by ArgoCD, so they do not need to be listed.
+  # Namespaced kinds of both charts + database/test-job.yaml. PVCs, Secrets
+  # and Services of the PostgreSQL instance are created by the OPERATOR, not
+  # by ArgoCD, so they are not listed (they are then also not shown in the
+  # Application's resource tree). Pod/ReplicaSet: see below.
   namespaceResourceWhitelist:
     - group: ""
       kind: ServiceAccount
@@ -64,3 +65,15 @@ spec:
       kind: Database
     - group: batch
       kind: Job                            # galaxy-db-test (PostSync hook)
+    # Pod (+ ReplicaSet): the pods are never in Git - Kubernetes creates them
+    # from the operator Deployment, the CNPG Cluster and the Job. They must
+    # still be allowed here: ArgoCD v3.6.6 adds a child resource to the
+    # Application's resource tree only if the project permits its kind
+    # (controller/appcontroller.go, getResourceTree).
+    # Without them the tree stops at the Deployment/Cluster: no pods in the UI, and
+    # status.summary.images stays empty - which the Image Updater uses to see
+    # which images an Application runs.
+    - group: apps
+      kind: ReplicaSet
+    - group: ""
+      kind: Pod

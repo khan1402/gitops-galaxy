@@ -89,6 +89,13 @@ check "$checked" "Image Updater checked the registry after the push ($(kubectl g
 result="$(kubectl logs deployment/argocd-image-updater-controller -n "$IU_NS" --since-time="$t_push" 2>/dev/null \
           | grep 'Processing results' | tail -n 1 || true)"
 echo "Image Updater result: ${result:-(no result line found)}"
+# Both conditions together are the proof: the updater DID compare both images
+# with Docker Hub (images_considered=2, so it saw $minor and $major_v) and
+# still updated nothing. images_considered=0 would mean it skipped the images
+# and proves nothing.
+considered="$(grep -o 'images_considered=[0-9]*' <<<"$result" | cut -d= -f2)"
+verify "it compared both images with Docker Hub (images_considered=${considered:-?}, expected 2)" \
+  test "${considered:-0}" -eq 2
 verify "it updated nothing (images_updated=0)" grep -q 'images_updated=0' <<<"$result"
 sleep 3   # a write-back would be pushed right after the check; give it time to show up
 

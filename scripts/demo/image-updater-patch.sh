@@ -90,6 +90,11 @@ for ((i = 0; i < WAIT_COMMIT; i += 3)); do
   sleep 3
 done
 check "$committed" "Git updated: values-dev-images.yaml on main has $new (after $((SECONDS - T0)) s)"
+if [[ "$committed" -ne 0 ]]; then
+  echo "Last Image Updater result (images_considered=0 = it found no matching image in app-dev):"
+  kubectl logs deployment/argocd-image-updater-controller -n "$IU_NS" --since=2m 2>/dev/null \
+    | grep 'Processing results' | tail -n 1 || true
+fi
 if [[ "$committed" -eq 0 ]]; then
   run git --no-pager log -1 --format='commit %h%nAuthor: %an <%ae>%nDate:   %ad%n%n    %B' "$head_now"
   run git --no-pager diff "$head_before" "$head_now" -- "$IMAGES_FILE"

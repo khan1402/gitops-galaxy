@@ -31,3 +31,11 @@ spec:
     - { group: apps, kind: StatefulSet }
     - { group: rbac.authorization.k8s.io, kind: Role }
     - { group: rbac.authorization.k8s.io, kind: RoleBinding }
+    # Pod: the pods are never in Git - Kubernetes creates them
+    # from the StatefulSet. They must still be allowed here: ArgoCD v3.6.6
+    # adds a child resource to the Application's resource tree only if the
+    # project permits its kind (controller/appcontroller.go, getResourceTree).
+    # Without them the tree stops at the StatefulSet: no pods in the UI, and
+    # status.summary.images stays empty - which the Image Updater uses to see
+    # which images an Application runs.
+    - { group: "", kind: Pod }

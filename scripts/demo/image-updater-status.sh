@@ -12,7 +12,7 @@
 #   - its logs show active image checks (one cycle every ~30 s)
 #   - the status of the ImageUpdater object: last check, images managed
 #   - the ignore list (versions rolled back by the pipeline)
-# Finishes in a few seconds.
+# Finishes in a few seconds (up to ~1.5 min right after the pod was created).
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -25,8 +25,9 @@ CM=argocd-image-updater-config
 
 step "Pod and ArgoCD Application"
 run kubectl get deployment,pods -n "$IU_NS" -l app.kubernetes.io/name=argocd-image-updater
-verify "Image Updater Deployment is Available" \
-  kubectl wait deployment "$DEPLOY" -n "$IU_NS" --for=condition=Available --timeout=5s
+# Right after a deploy the pod may still be starting: wait up to 60 s.
+verify "Image Updater Deployment is Available (waited up to 60 s)" \
+  kubectl wait deployment "$DEPLOY" -n "$IU_NS" --for=condition=Available --timeout=60s
 image="$(kubectl get deployment "$DEPLOY" -n "$IU_NS" -o jsonpath='{.spec.template.spec.containers[0].image}')"
 echo "Image: $image"
 state="$(kubectl get application image-updater -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
@@ -55,10 +56,25 @@ matches_app_dev() { [[ "$matched" == 1 && "$managed" == 2 ]]; }
 verify "it matched the Application app-dev ($matched) and manages both images ($managed)" matches_app_dev
 
 step "Logs: active image checks (last 2 minutes)"
-logs="$(kubectl logs deployment/"$DEPLOY" -n "$IU_NS" --since=2m 2>/dev/null || true)"
+# A freshly started pod needs up to one interval (30 s) for its first check.
+T0=$SECONDS
+while :; do
+  logs="$(kubectl logs deployment/"$DEPLOY" -n "$IU_NS" --since=2m 2>/dev/null || true)"
+  grep -q 'Processing results' <<<"$logs" && break
+  (( SECONDS - T0 >= 45 )) && break
+  echo "  waiting for the first check cycle ... $((SECONDS - T0)) s"
+  sleep 5
+done
 grep -E 'Starting image update cycle|Processing results' <<<"$logs" | tail -n 6 || true
 cycles="$(grep -c 'Processing results' <<<"$logs" || true)"
-verify "Image Updater finished $cycles check cycles in 2 min (expected ~4 at 30 s)" test "$cycles" -ge 2
+verify "Image Updater finished $cycles check cycle(s) in the last 2 min (one every 30 s)" test "$cycles" -ge 1
+# "images_considered" counts the images it really compared with Docker Hub.
+# 0 means it found no matching image running in app-dev and skipped both -
+# then it can never update anything, even though the log looks busy.
+last_result="$(grep 'Processing results' <<<"$logs" | tail -n 1 || true)"
+considered="$(grep -o 'images_considered=[0-9]*' <<<"$last_result" | cut -d= -f2)"
+verify "the last check considered both images (images_considered=${considered:-?}, expected 2)" \
+  test "${considered:-0}" -eq 2
 last="$(jq -r '.status.lastCheckedAt // "never"' <<<"$iu")"
 echo "status.lastCheckedAt: $last   (now: $(date -u +%Y-%m-%dT%H:%M:%SZ))"
 
