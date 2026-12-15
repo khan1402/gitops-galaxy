@@ -40,9 +40,12 @@ jenkins_login() {
 }
 
 # jget <path> [curl args...]
+# -g (--globoff): the Jenkins JSON API uses [ ] and { } in its query
+# ("?tree=jobs[name]", "{0,8}"). Without -g curl reads them as its own URL
+# patterns and sends no request at all, so every check looked like "missing".
 jget() {
   local path="$1"; shift
-  curl -sf -m 15 -K "$JENKINS_TMP/curl.cfg" -b "$JENKINS_TMP/cookies" -c "$JENKINS_TMP/cookies" "$@" "$JENKINS_URL$path"
+  curl -gsf -m 15 -K "$JENKINS_TMP/curl.cfg" -b "$JENKINS_TMP/cookies" -c "$JENKINS_TMP/cookies" "$@" "$JENKINS_URL$path"
 }
 
 # jpost <path> [curl args...]: Jenkins protects POST requests with a "crumb"
@@ -50,7 +53,7 @@ jget() {
 jpost() {
   local path="$1" crumb; shift
   crumb="$(jget /crumbIssuer/api/json | jq -r '.crumbRequestField + ":" + .crumb')"
-  curl -sf -m 30 -K "$JENKINS_TMP/curl.cfg" -b "$JENKINS_TMP/cookies" -c "$JENKINS_TMP/cookies" \
+  curl -gsf -m 30 -K "$JENKINS_TMP/curl.cfg" -b "$JENKINS_TMP/cookies" -c "$JENKINS_TMP/cookies" \
     -H "$crumb" -X POST "$@" "$JENKINS_URL$path"
 }
 
@@ -67,7 +70,7 @@ trigger_build() {
            | tr -d '\r' | sed -n 's/^[Ll]ocation: //p')"
   [[ -n "$queue" ]] || { echo "ERROR: Jenkins did not queue the build" >&2; return 1; }
   for _ in $(seq 1 60); do
-    n="$(curl -sf -m 10 -K "$JENKINS_TMP/curl.cfg" "${queue%/}/api/json" | jq -r '.executable.number // empty' || true)"
+    n="$(curl -gsf -m 10 -K "$JENKINS_TMP/curl.cfg" "${queue%/}/api/json" | jq -r '.executable.number // empty' || true)"
     [[ -n "$n" ]] && { echo "$n"; return 0; }
     sleep 1
   done

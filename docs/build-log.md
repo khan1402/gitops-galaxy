@@ -578,6 +578,16 @@ Sources: docs/user-guide/helm.md and the hook code in
   although Git, the cluster and the page were all unchanged.
   **Fix:** `page_versions` in lib.sh retries up to 3 times, 2 s apart, before
   it returns an empty result. Every demo reads the page through this function.
+- **Problem (live test):** jenkins-status.sh reported FAIL for "job exists",
+  "DEMO_BROKEN parameter" and all 4 credentials, although Jenkins had them all
+  (checked by hand with `curl -g`). Build #1 itself was correct: the loop guard
+  skipped it as the first poll, result NOT_BUILT.
+  **Cause:** the Jenkins JSON API query uses [ ] and { } (`?tree=jobs[name]`,
+  `{0,8}`). curl treats them as its own URL glob patterns, so without `-g` it
+  sends no request and returns nothing.
+  **Fix:** `-g` (--globoff) on every curl call in jenkins-lib.sh (jget, jpost,
+  queue poll). All Jenkins demos send their requests through these calls. The
+  other demos use no [ ] or { } in their URLs.
 
 ### Open points for Group 4
 - The pipeline adds a rolled-back version to `ignoreTags` in
