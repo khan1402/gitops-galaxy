@@ -57,7 +57,8 @@ spec:
         # each new version as the first item ('- "X.Y.Z"', 2 spaces deeper).
         # A changed list is a spec change, so the Image Updater checks app-dev
         # again at once (no wait for the 30 s interval).
-        ignoreTags: []
+        ignoreTags:
+          - "1.0.3"
       images:
         # "~1.0" = >= 1.0.0 and < 1.1.0: PATCH updates only. 1.0.9 is taken,
         # 1.1.0 (minor) and 2.0.0 (major) are ignored - those need a person to

@@ -25,9 +25,9 @@ spec:
   # "name:" - keep the format (name line, then value line).
   info:
     - name: Pipeline build
-      value: "none yet"
+      value: "#4 version 1.0.3"
     - name: Pipeline result
-      value: "none yet"
+      value: "FAILED: 1.0.3 - rolling back"
   # Requirement: app deployed through an AppProject that limits source,
   # destinations and resource kinds (argocd/projects/gitops-galaxy.yaml).
   project: gitops-galaxy
