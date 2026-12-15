@@ -23,8 +23,8 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 need kubectl jq
 
-NS=app-dev
-APP=app-dev
+NS="app-dev"
+APP="app-dev"
 CM=gitops-galaxy-frontend
 SVC=gitops-galaxy-backend
 TIMEOUT=20          # seconds to wait for each self-heal
@@ -69,6 +69,7 @@ heal_and_check() {
 }
 
 step "Starting point: $APP in Git state"
+wait_synced_healthy "$APP" >/dev/null
 run kubectl get application "$APP" -n argocd
 state="$(app_state)"
 verify "$APP starts Synced/Healthy ($state)" grep -q '^Synced/Healthy' <<<"$state"

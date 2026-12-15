@@ -1,200 +1,331 @@
-// Jenkinsfile - gitops-galaxy CI/CD pipeline, running INSIDE Kubernetes.
+// Jenkinsfile - gitops-galaxy CI/CD pipeline (GitOps: Jenkins builds, Git decides, ArgoCD deploys).
 //
-// Every build runs in its own pod (ci/build-agent-pod.yaml), deleted afterwards.
-// Jenkins checks Gitea every minute. For every new commit:
-//   1. Version      - short commit ID = image tag; record the live version (for rollback)
-//   2. Code checks  - Ruff, Bandit, pytest                        (container: python)
-//   3. Build & push - Kaniko builds both images, pushes to Docker Hub  (kaniko)
-//   4. Image scan   - Trivy: stop on a CRITICAL fixable vulnerability  (trivy)
-//   5. Deploy       - rolling update of backend, then frontend    (tools: kubectl)
-//   6. Smoke test   - through the Ingress: new version on 2+ frontend pods
-//   7. Load test    - k6: fail on errors or slow pages             (k6)
+// Runs in Jenkins (namespace cicd), job "gitops-galaxy" (manifests/cicd/jenkins-casc.yaml).
+// Started by SCM polling (Jenkins checks main on Gitea every minute - Gitea
+// cannot reach Jenkins for a webhook) or by hand: "Build with Parameters".
+// Parameter DEMO_BROKEN=true publishes a version that crashes at start, to
+// show the automatic rollback (scripts/demo/jenkins-rollback.sh).
 //
-// A failure in 1-4 blocks the deploy: users keep the version they have.
-// A failure in 5-7 deploys the previous version again automatically.
-// Every result is posted to Slack.
+//  0. Loop guard        (controller, no pod) skip a polling build when every new
+//                       commit is a bot commit or has [skip ci]
+//  1. Prepare           next free version X.Y.Z, tools, ArgoCD token check
+//  2. Test + build      in parallel: Ruff/Bandit/pytest | Kaniko builds both images
+//                       into tar files (not pushed yet) | Trivy database download
+//  3. Scan              Trivy on the tars: stop on a CRITICAL vulnerability with a fix
+//  4. Publish           crane pushes both images as X.Y.Z to Docker Hub
+//  5. Image Updater     wait for its Git commit: values-dev-images.yaml = X.Y.Z
+//  6. Deploy (ArgoCD)   argocd app sync + watch: app-dev Synced, Healthy, pods on X.Y.Z
+//  7. Health check      through the Ingress: HTTP 200, page shows X.Y.Z, 2 frontend pods
+//  8. Record in Git     spec.info of the Application app-dev (bot commit, [skip ci]);
+//                       the root app applies it - the pipeline manages the Application
+// A failure in 1-3 publishes nothing: app-dev keeps its version.
+// A failure in 4-7 starts the ROLLBACK: X.Y.Z is added to ignoreTags (Git), the
+// Image Updater writes the previous version back, ArgoCD deploys it, the health
+// check runs again. The build still ends FAILED - the new version was bad.
+//
+// Jenkins never uses kubectl: the build pod has no Kubernetes token. It changes
+// Git (ci/gitops.sh) and talks to ArgoCD with the argocd CLI and the token of
+// the ArgoCD user "ci" (ci/argocd.sh): get + sync only.
 
 pipeline {
-    agent {
-        kubernetes {
-            yamlFile 'ci/build-agent-pod.yaml'
-        }
-    }
+    // No pod for the loop guard: it only reads the change log, so a skipped
+    // build costs no pod start. The CI/CD stage below brings its own pod.
+    agent none
 
     options {
         timestamps()
         ansiColor('xterm')
-        disableConcurrentBuilds()                       // never two deploys at once
-        buildDiscarder(logRotator(numToKeepStr: '20'))  // keep the last 20 builds
+        disableConcurrentBuilds()                       // one pipeline at a time: one writer of main
+        buildDiscarder(logRotator(numToKeepStr: '30'))
         timeout(time: 30, unit: 'MINUTES')
     }
 
     environment {
-        DOCKERHUB_USER  = 'zeek14'
-        IMAGE_PREFIX    = 'galaxy'
-        APP_NAMESPACE   = 'app'
-        // The Ingress controller's Service: the same path users take (Ingress -> frontend -> backend)
-        LB_URL          = 'http://ingress-nginx-controller.ingress-nginx.svc.cluster.local/'
-        PUBLIC_URL      = 'http://192.168.0.122/'
-        KUBECTL_VERSION = 'v1.37.0'                     // same version as the cluster
+        REPO_URL          = 'https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git'
+        IMAGE_REPO_PREFIX = 'zeek14/galaxy'             // zeek14/galaxy-backend, zeek14/galaxy-frontend
+        APP               = 'app-dev'                   // the ArgoCD Application the Image Updater updates
+        // Author of the pipeline's own Git commits. Must stay in BOT_AUTHORS.
+        BOT_NAME          = 'jenkins-gitops-galaxy'
+        BOT_EMAIL         = 'jenkins@gitops-galaxy.local'
+        // Commits by these names never start a build (loop guard). The Image
+        // Updater's name is git.user in argocd/image-updater/values.yaml.
+        BOT_AUTHORS       = 'argocd-image-updater,jenkins-gitops-galaxy'
+        // argocd CLI: the ArgoCD server inside the cluster (plain HTTP, see
+        // server.insecure in argocd/install/values.yaml). The CLI reads these.
+        ARGOCD_SERVER     = 'argocd-server.argocd.svc.cluster.local:80'
+        ARGOCD_OPTS       = '--plaintext --grpc-web'
+        // Health check: the ingress controller's Service + the app-dev host
+        // name = the same path a user's request takes (Ingress -> frontend -> backend).
+        INGRESS_URL       = 'http://ingress-nginx-controller.ingress-nginx.svc.cluster.local/'
+        SMOKE_HOST        = 'app-dev.192.168.0.122.nip.io'
+        // jq for the argocd container (its image has none). Static binary,
+        // pinned and checked against the SHA-256 published with the release.
+        JQ_VERSION        = '1.8.2'
+        JQ_SHA256         = 'b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f'
+        JQ                = '.ci-bin/jq'                // relative to the workspace
     }
 
     stages {
-        stage('Version') {
+        stage('Loop guard') {
             steps {
-                // jnlp container: does the checkout, has git
-                script {
-                    env.IMAGE_TAG = sh(script: 'git rev-parse --short=7 HEAD', returnStdout: true).trim()
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.IMAGE_TAG}"
-                }
-                sh 'git log -1 --format="Commit %h by %an: %s"'
+                script { loopGuard() }
+            }
+        }
 
-                container('tools') {
-                    // Small tool kit for deploy, smoke test and Slack.
-                    sh '''
-                        apk add --no-cache --quiet bash curl git python3
-                        curl -fsSLo /usr/local/bin/kubectl \
-                          "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
-                        chmod +x /usr/local/bin/kubectl
-                        git config --global --add safe.directory "$WORKSPACE"
-                        kubectl version --client
-                    '''
-                    script {
-                        // What users run right now = what we roll back to if this deploy fails.
-                        env.PREVIOUS_TAG = sh(script: 'bash ci/deploy.sh current', returnStdout: true).trim()
+        stage('CI/CD') {
+            when {
+                beforeAgent true                        // no pod at all for a skipped build
+                expression { env.SKIP_BUILD != 'true' }
+            }
+            agent {
+                kubernetes {
+                    yamlFile 'ci/build-agent-pod.yaml'
+                }
+            }
+            stages {
+                stage('Prepare') {
+                    steps {
+                        container('tools') {
+                            sh '''
+                                echo ">>> [Prepare] tools"
+                                apk add --no-cache --quiet bash curl git jq python3 py3-yaml
+                                git config --global --add safe.directory '*'
+                                mkdir -p .ci-bin
+                                curl -fsSL --retry 3 -o "$JQ" \
+                                  "https://github.com/jqlang/jq/releases/download/jq-${JQ_VERSION}/jq-linux-amd64"
+                                echo "${JQ_SHA256}  ${JQ}" | sha256sum -c -
+                                chmod 755 "$JQ"
+                                git log -1 --format='>>> [Prepare] build commit %h by %an: %s'
+                            '''
+                            withCredentials([usernamePassword(credentialsId: 'gitea',
+                                    usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+                                script {
+                                    env.VERSION_LINE = sh(script: 'bash ci/gitops.sh line', returnStdout: true).trim()
+                                    env.PREVIOUS_VERSION = sh(script: 'bash ci/gitops.sh images', returnStdout: true).trim().tokenize(' ')[0]
+                                }
+                                sh 'bash ci/gitops.sh ignored > ignored.txt'
+                            }
+                        }
+                        container('crane') {
+                            // Every tag of both images on Docker Hub (used versions).
+                            sh 'for c in backend frontend; do crane ls "$IMAGE_REPO_PREFIX-$c"; done > registry-tags.txt'
+                        }
+                        container('tools') {
+                            script {
+                                env.VERSION = sh(script: 'bash ci/next-version.sh "$VERSION_LINE" registry-tags.txt ignored.txt',
+                                                 returnStdout: true).trim()
+                            }
+                            sh 'echo ">>> [Prepare] ignoreTags on main: $(tr "\\n" " " < ignored.txt)"'
+                        }
+                        container('argocd') {
+                            withCredentials([string(credentialsId: 'argocd-ci-token', variable: 'ARGOCD_AUTH_TOKEN')]) {
+                                sh 'bash ci/argocd.sh whoami'
+                            }
+                        }
+                        script {
+                            def broken = params.DEMO_BROKEN == true
+                            currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.VERSION}${broken ? ' DEMO_BROKEN' : ''}"
+                            echo ">>> [Prepare] new version ${env.VERSION} (line ${env.VERSION_LINE}.x); " +
+                                 "app-dev runs ${env.PREVIOUS_VERSION}; DEMO_BROKEN=${broken}"
+                        }
                     }
                 }
-                echo "Live version before this build: ${env.PREVIOUS_TAG ?: 'none'}"
-            }
-        }
 
-        stage('Code checks') {
-            steps {
-                container('python') {
-                    sh 'rm -rf reports'
-                    sh 'bash ci/code-checks.sh backend'
-                    sh 'bash ci/code-checks.sh frontend'
-                }
-            }
-        }
-
-        stage('Build & push (Kaniko)') {
-            steps {
-                container('kaniko') {
-                    // No Docker daemon: Kaniko reads the Dockerfile, builds the image
-                    // in user space and pushes it straight to Docker Hub, using the
-                    // login file mounted from the dockerhub-push Secret.
-                    // --cleanup: reset Kaniko's filesystem between the two builds.
-                    sh '''
-                        for component in backend frontend; do
-                          /kaniko/executor \
-                            --context "$WORKSPACE/app/$component" \
-                            --dockerfile "$WORKSPACE/app/$component/Dockerfile" \
-                            --build-arg APP_VERSION="$IMAGE_TAG" \
-                            --destination "$DOCKERHUB_USER/$IMAGE_PREFIX-$component:$IMAGE_TAG" \
-                            --digest-file "$WORKSPACE/$component.digest" \
-                            --push-retry 3 \
-                            --cleanup
-                        done
-                    '''
-                }
-                container('tools') {
-                    // The build artifact: which commit produced which exact images.
-                    sh '''
-                        {
-                          echo "version:  $IMAGE_TAG"
-                          echo "commit:   $(git rev-parse HEAD)"
-                          echo "built:    $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-                          echo "jenkins:  build #$BUILD_NUMBER"
-                          for component in backend frontend; do
-                            echo "$component: $DOCKERHUB_USER/$IMAGE_PREFIX-$component@$(cat "$component.digest")"
-                          done
-                        } > build-info.txt
-                        cat build-info.txt
-                    '''
-                }
-                archiveArtifacts artifacts: 'build-info.txt', fingerprint: true
-            }
-        }
-
-        stage('Image scan (Trivy)') {
-            steps {
-                container('trivy') {
-                    // Scans the image straight from Docker Hub (no Docker daemon needed).
-                    // Report HIGH + CRITICAL, but only FAIL on CRITICAL with a fix available.
-                    // The image is never deployed if this stage fails.
-                    sh '''
-                        for component in backend frontend; do
-                          image="$DOCKERHUB_USER/$IMAGE_PREFIX-$component:$IMAGE_TAG"
-                          echo "=== Trivy: $image - HIGH + CRITICAL (report only) ==="
-                          trivy image --quiet --scanners vuln --ignore-unfixed \
-                            --severity HIGH,CRITICAL --exit-code 0 "$image"
-                          echo "=== Trivy: $image - gate: fail on CRITICAL with a fix available ==="
-                          trivy image --quiet --scanners vuln --ignore-unfixed \
-                            --severity CRITICAL --exit-code 1 "$image"
-                        done
-                    '''
-                }
-            }
-        }
-
-        stage('Deploy') {
-            steps {
-                script {
-                    // From here on, a failure means the cluster may run a broken
-                    // version -> the post section rolls back.
-                    env.DEPLOY_STARTED = 'true'
-                    deployVersion(env.IMAGE_TAG)
-                }
-            }
-        }
-
-        stage('Smoke test') {
-            steps {
-                container('tools') {
-                    sh 'bash scripts/smoke-test.sh "$LB_URL" "$IMAGE_TAG"'
-                }
-            }
-        }
-
-        stage('Load test') {
-            steps {
-                container('k6') {
-                    sh 'k6 run --quiet -e TARGET_URL="$LB_URL" -e VERSION="$IMAGE_TAG" ci/load-test.js'
-                }
-            }
-        }
-    }
-
-    post {
-        always {
-            // Unit test results -> "Tests" tab and trend graph in Jenkins.
-            junit testResults: 'reports/*.xml', allowEmptyResults: true
-        }
-        success {
-            notifySlack('SUCCESS', "Version ${env.IMAGE_TAG} is live on ${env.PUBLIC_URL}")
-        }
-        failure {
-            script {
-                if (env.DEPLOY_STARTED != 'true') {
-                    // Failed in a check, build or scan: the cluster was never touched.
-                    notifySlack('BLOCKED', "Version ${env.IMAGE_TAG} failed before deploy. " +
-                                      "Users still see ${env.PREVIOUS_TAG ?: 'the previous version'}.")
-                } else if (!env.PREVIOUS_TAG || env.PREVIOUS_TAG == env.IMAGE_TAG) {
-                    notifySlack('ROLLBACK_FAILED', "Version ${env.IMAGE_TAG} failed after deploy and " +
-                                              "there is no different previous version to roll back to.")
-                } else {
-                    echo "=== ROLLBACK: deploying the previous version ${env.PREVIOUS_TAG} ==="
-                    try {
-                        deployVersion(env.PREVIOUS_TAG)
-                        container('tools') {
-                            sh 'bash scripts/smoke-test.sh "$LB_URL" "$PREVIOUS_TAG"'
+                stage('Test + build') {
+                    failFast true
+                    parallel {
+                        stage('Test') {
+                            steps {
+                                container('python') {
+                                    sh 'rm -rf reports'
+                                    sh 'bash ci/code-checks.sh backend'
+                                    sh 'bash ci/code-checks.sh frontend'
+                                }
+                            }
                         }
-                        notifySlack('ROLLED_BACK', "Version ${env.IMAGE_TAG} failed after deploy. " +
-                                              "Rolled back to ${env.PREVIOUS_TAG} - users see a working site.")
-                    } catch (err) {
-                        notifySlack('ROLLBACK_FAILED', "Version ${env.IMAGE_TAG} failed AND the rollback to " +
-                                                  "${env.PREVIOUS_TAG} failed: ${err.getMessage()}")
+                        stage('Build') {
+                            steps {
+                                container('kaniko') {
+                                    // --no-push + --tar-path: the image is saved as a file in the
+                                    // workspace. Docker Hub gets it only in "Publish", after the
+                                    // tests and the scan passed - a tag on Docker Hub is enough
+                                    // for the Image Updater to deploy it.
+                                    // --cleanup: reset Kaniko's filesystem between the two builds.
+                                    sh '''
+                                        for c in backend frontend; do
+                                          echo ">>> [Build] Kaniko: $IMAGE_REPO_PREFIX-$c:$VERSION"
+                                          /kaniko/executor \
+                                            --context "$WORKSPACE/app/$c" \
+                                            --dockerfile "$WORKSPACE/app/$c/Dockerfile" \
+                                            --build-arg APP_VERSION="$VERSION" \
+                                            --label org.opencontainers.image.version="$VERSION" \
+                                            --label org.opencontainers.image.revision="${GIT_COMMIT:-unknown}" \
+                                            --destination "$IMAGE_REPO_PREFIX-$c:$VERSION" \
+                                            --no-push --tar-path "$WORKSPACE/$c.tar" \
+                                            --cleanup
+                                        done
+                                    '''
+                                }
+                            }
+                        }
+                        stage('Trivy DB') {
+                            steps {
+                                container('trivy') {
+                                    // Download the vulnerability database while the build runs.
+                                    sh 'trivy image --download-db-only --quiet && echo ">>> [Trivy DB] ready"'
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('Scan') {
+                    steps {
+                        container('trivy') {
+                            // Report HIGH + CRITICAL, but only FAIL on CRITICAL with a fix available.
+                            sh '''
+                                for c in backend frontend; do
+                                  echo ">>> [Scan] Trivy $c.tar - HIGH + CRITICAL (report only)"
+                                  trivy image --quiet --skip-db-update --scanners vuln --ignore-unfixed \
+                                    --severity HIGH,CRITICAL --exit-code 0 --input "$c.tar"
+                                  echo ">>> [Scan] Trivy $c.tar - gate: fail on CRITICAL with a fix available"
+                                  trivy image --quiet --skip-db-update --scanners vuln --ignore-unfixed \
+                                    --severity CRITICAL --exit-code 1 --input "$c.tar"
+                                done
+                            '''
+                        }
+                    }
+                }
+
+                stage('Publish') {
+                    steps {
+                        script {
+                            // From here on a tag may exist on Docker Hub: any failure
+                            // means "roll back" (the version goes into ignoreTags).
+                            env.PUBLISHED = 'true'
+                            guarded("publishing ${env.VERSION} to Docker Hub failed") {
+                                container('crane') {
+                                    // DEMO_BROKEN: the built image is pushed under a tag the Image
+                                    // Updater ignores (ci-build-N, not X.Y.Z); X.Y.Z is then a copy
+                                    // with a start command that exits at once (crane mutate --cmd).
+                                    // The app code and the Dockerfiles stay untouched.
+                                    sh '''
+                                        : > build-info.txt
+                                        for c in backend frontend; do
+                                          repo="$IMAGE_REPO_PREFIX-$c"
+                                          if [ "${DEMO_BROKEN:-false}" = "true" ]; then
+                                            echo ">>> [Publish] DEMO_BROKEN: $repo:$VERSION = the built image, but it exits at start"
+                                            crane push "$c.tar" "$repo:ci-build-$BUILD_NUMBER"
+                                            crane mutate "$repo:ci-build-$BUILD_NUMBER" \
+                                              --cmd "sh,-c,echo DEMO_BROKEN - Jenkins build $BUILD_NUMBER made this image exit on purpose >&2; exit 1" \
+                                              --tag "$repo:$VERSION"
+                                          else
+                                            echo ">>> [Publish] $repo:$VERSION"
+                                            crane push "$c.tar" "$repo:$VERSION"
+                                          fi
+                                          echo "$c: $repo:$VERSION@$(crane digest "$repo:$VERSION")" >> build-info.txt
+                                        done
+                                        echo "commit: ${GIT_COMMIT:-unknown}" >> build-info.txt
+                                        cat build-info.txt
+                                    '''
+                                }
+                                archiveArtifacts artifacts: 'build-info.txt', fingerprint: true
+                            }
+                        }
+                    }
+                }
+
+                stage('Image Updater') {
+                    when { expression { env.DEPLOY_FAILED != 'true' } }
+                    steps {
+                        script {
+                            echo ">>> [Image Updater] waiting for its Git commit: ${env.VERSION} in values-dev-images.yaml " +
+                                 "(it checks Docker Hub every 30 s)"
+                            guarded("the Image Updater did not write ${env.VERSION} to Git within 120 s") {
+                                container('tools') {
+                                    withCredentials([usernamePassword(credentialsId: 'gitea',
+                                            usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+                                        def out = sh(script: 'bash ci/gitops.sh wait-images "$VERSION" 120',
+                                                     returnStdout: true).trim()
+                                        echo ">>> [Image Updater] main commit ${out.tokenize(' ')[1]} sets ${env.VERSION}"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('Deploy (ArgoCD)') {
+                    when { expression { env.DEPLOY_FAILED != 'true' } }
+                    steps {
+                        script {
+                            guarded("ArgoCD could not roll out ${env.VERSION} (sync failed or Deployment Degraded)") {
+                                argocd('bash ci/argocd.sh deploy "$APP" "$VERSION" 180')
+                            }
+                        }
+                    }
+                }
+
+                stage('Health check') {
+                    when { expression { env.DEPLOY_FAILED != 'true' } }
+                    steps {
+                        script {
+                            guarded("the health check of ${env.VERSION} through the Ingress failed") {
+                                container('tools') {
+                                    sh 'bash scripts/smoke-test.sh "$INGRESS_URL" "$VERSION"'
+                                }
+                            }
+                        }
+                    }
+                }
+
+                stage('Rollback') {
+                    when { expression { env.DEPLOY_FAILED == 'true' } }
+                    steps {
+                        script { rollback() }
+                    }
+                }
+
+                stage('Record in Git') {
+                    when { expression { env.DEPLOY_FAILED != 'true' } }
+                    steps {
+                        script {
+                            env.RESULT_TEXT = "SUCCESS: ${env.VERSION} live"
+                            // The deploy worked; a problem here only makes the build UNSTABLE.
+                            catchError(buildResult: 'UNSTABLE', stageResult: 'UNSTABLE') {
+                                recordInGit("ci(jenkins): app-dev runs ${env.VERSION} (build #${env.BUILD_NUMBER})", '')
+                                argocd('bash ci/argocd.sh refresh root && ' +
+                                       'bash ci/argocd.sh wait-info "$APP" "Pipeline result" "$RESULT_TEXT" 90')
+                            }
+                            currentBuild.description = "${env.VERSION} live on app-dev"
+                            echo ">>> [Done] ${env.VERSION} is live on app-dev"
+                        }
+                    }
+                }
+            }
+            post {
+                always {
+                    junit testResults: 'reports/*.xml', allowEmptyResults: true
+                }
+                success {
+                    notifySlack('SUCCESS', "Version ${env.VERSION} is live on http://${env.SMOKE_HOST}/")
+                }
+                unstable {
+                    notifySlack('SUCCESS', "Version ${env.VERSION} is live, but recording the result in Git failed.")
+                }
+                failure {
+                    script {
+                        if (env.PUBLISHED != 'true') {
+                            currentBuild.description = "failed before publish - nothing deployed"
+                            notifySlack('BLOCKED', "Build #${env.BUILD_NUMBER} failed before publishing " +
+                                        "(test, build or scan). app-dev still runs ${env.PREVIOUS_VERSION ?: 'its version'}.")
+                        } else if (env.ROLLBACK_OK == 'true') {
+                            notifySlack('ROLLED_BACK', "Version ${env.VERSION} failed: ${env.FAIL_REASON}. " +
+                                        "Rolled back to ${env.ROLLBACK_VERSION}; ${env.VERSION} is in ignoreTags.")
+                        } else {
+                            notifySlack('ROLLBACK_FAILED', "Version ${env.VERSION} failed: ${env.FAIL_REASON}. " +
+                                        "The automatic rollback did not finish - check app-dev in ArgoCD.")
+                        }
                     }
                 }
             }
@@ -204,11 +335,139 @@ pipeline {
 
 // --- Helpers ---------------------------------------------------------------
 
-// Deploy one version with the same script as every deploy (rolling update).
-def deployVersion(String tag) {
-    container('tools') {
-        sh "bash ci/deploy.sh ${tag}"
+// Loop guard: a build started by SCM polling runs only if at least one new
+// commit needs it. Bot commits (BOT_AUTHORS) and commits with "[skip ci]" in
+// the title do not: the Image Updater's tag commits and the pipeline's own
+// ignoreTags/spec.info commits would otherwise start the next build, forever.
+// Builds started by hand or by API always run. A skipped build ends NOT_BUILT.
+def loopGuard() {
+    boolean byPolling = !currentBuild.getBuildCauses('hudson.triggers.SCMTrigger$SCMTriggerCause').isEmpty()
+    List commits = changeLog()
+    List bots = env.BOT_AUTHORS.tokenize(',')
+    echo ">>> [Loop guard] started by ${byPolling ? 'SCM polling (new commits on main)' : 'a person or an API call'}; " +
+         "${commits.size()} new commit(s):"
+    int needed = 0
+    for (c in commits) {
+        String verdict = 'needs a build'
+        if (bots.contains(c.author)) {
+            verdict = 'bot author - no build'
+        } else if (c.msg.contains('[skip ci]')) {
+            verdict = '[skip ci] - no build'
+        } else {
+            needed++
+        }
+        echo "      ${c.id}  ${c.author}: ${c.msg}  -> ${verdict}"
     }
+    if (!byPolling) {
+        echo '>>> [Loop guard] RUN: started by hand - only polling builds are filtered'
+    } else if (commits.isEmpty()) {
+        skipBuild('no new commits to inspect (first poll of this job)')
+    } else if (needed == 0) {
+        skipBuild("all ${commits.size()} new commit(s) are bot commits or [skip ci]")
+    } else {
+        echo ">>> [Loop guard] RUN: ${needed} commit(s) need a build"
+    }
+}
+
+def skipBuild(String reason) {
+    env.SKIP_BUILD = 'true'
+    currentBuild.result = 'NOT_BUILT'
+    currentBuild.description = "Skipped: ${reason}"
+    echo ">>> [Loop guard] SKIP: ${reason}"
+}
+
+// The commits of this build (since the previous build), as plain strings.
+// The job loads the Jenkinsfile with a full checkout (lightweight(false) in
+// jenkins-casc.yaml), so the change log exists before any pod starts.
+// @NonCPS: the change log objects cannot be saved between pipeline steps.
+@NonCPS
+def changeLog() {
+    def out = []
+    for (changeSet in currentBuild.changeSets) {
+        for (entry in changeSet.items) {
+            out.add([id: entry.commitId.substring(0, 7), author: entry.author.fullName, msg: entry.msg])
+        }
+    }
+    return out
+}
+
+// guarded(reason) { ... }: run a deploy step. If it fails, the stage is red,
+// the build is FAILED, the remaining deploy stages are skipped and the
+// "Rollback" stage runs.
+def guarded(String reason, Closure body) {
+    env.DEPLOY_FAILED = 'true'
+    env.FAIL_REASON = reason
+    catchError(buildResult: 'FAILURE', stageResult: 'FAILURE') {
+        body()
+        env.DEPLOY_FAILED = 'false'
+        env.FAIL_REASON = ''
+    }
+}
+
+// argocd(script): run a shell command in the argocd container with the ci token.
+def argocd(String script) {
+    container('argocd') {
+        withCredentials([string(credentialsId: 'argocd-ci-token', variable: 'ARGOCD_AUTH_TOKEN')]) {
+            sh script
+        }
+    }
+}
+
+// recordInGit(message, ignore): commit spec.info (+ ignoreTags) with the write token.
+def recordInGit(String message, String ignore) {
+    container('tools') {
+        withCredentials([usernamePassword(credentialsId: 'gitea-write',
+                usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+            withEnv(["RECORD_MESSAGE=${message}", "RECORD_IGNORE=${ignore}"]) {
+                sh '''
+                    bash ci/gitops.sh record \
+                      --build "#$BUILD_NUMBER version $VERSION" \
+                      --result "$RESULT_TEXT" \
+                      --message "$RECORD_MESSAGE" \
+                      ${RECORD_IGNORE:+--ignore "$RECORD_IGNORE"}
+                '''
+            }
+        }
+    }
+}
+
+// Rollback through Git, the same path as every deploy:
+//   1. VERSION into ignoreTags (commit + push) - ArgoCD applies the changed
+//      ImageUpdater, and the Image Updater writes the highest version that is
+//      not ignored = the previous good one
+//   2. wait for that commit, deploy it with ArgoCD, health check
+//   3. record the result; the build ends FAILED in every case
+def rollback() {
+    echo ">>> [Rollback] ${env.VERSION} failed: ${env.FAIL_REASON}"
+    env.ROLLBACK_OK = 'false'
+    try {
+        env.RESULT_TEXT = "FAILED: ${env.VERSION} - rolling back"
+        recordInGit("ci(jenkins): ignore ${env.VERSION} - deploy failed, roll back app-dev", env.VERSION)
+        argocd('bash ci/argocd.sh refresh root')
+        echo ">>> [Rollback] ${env.VERSION} is in ignoreTags; waiting for the Image Updater to write the previous version"
+        container('tools') {
+            withCredentials([usernamePassword(credentialsId: 'gitea',
+                    usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+                env.ROLLBACK_VERSION = sh(script: 'bash ci/gitops.sh wait-images "!$VERSION" 150',
+                                          returnStdout: true).trim().tokenize(' ')[0]
+            }
+        }
+        echo ">>> [Rollback] Git has ${env.ROLLBACK_VERSION} again (app-dev ran ${env.PREVIOUS_VERSION} before this build)"
+        argocd('bash ci/argocd.sh deploy "$APP" "$ROLLBACK_VERSION" 180')
+        container('tools') {
+            sh 'bash scripts/smoke-test.sh "$INGRESS_URL" "$ROLLBACK_VERSION"'
+        }
+        env.RESULT_TEXT = "FAILED: ${env.VERSION} - rolled back to ${env.ROLLBACK_VERSION}"
+        recordInGit("ci(jenkins): app-dev rolled back to ${env.ROLLBACK_VERSION} (${env.VERSION} failed)", '')
+        env.ROLLBACK_OK = 'true'
+        echo ">>> [Rollback] ROLLBACK SUCCEEDED: app-dev runs ${env.ROLLBACK_VERSION} again and passed the health check"
+    } catch (err) {
+        echo ">>> [Rollback] ROLLBACK FAILED: ${err.getMessage()}"
+    }
+    currentBuild.description = "${env.VERSION} FAILED (${env.FAIL_REASON}) - " +
+        (env.ROLLBACK_OK == 'true' ? "rolled back to ${env.ROLLBACK_VERSION}" : 'rollback FAILED')
+    error("Version ${env.VERSION} failed: ${env.FAIL_REASON}. " +
+          (env.ROLLBACK_OK == 'true' ? "Automatic rollback to ${env.ROLLBACK_VERSION} succeeded." : 'Automatic rollback FAILED.'))
 }
 
 // Post the result to Slack. A missing credential or a Slack outage never fails the build.

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # notify.sh - post a pipeline result to Slack (#deployments).
 #
-#   NOTIFY_STATUS=SUCCESS NOTIFY_TEXT="Version abc1234 is live" bash ci/notify.sh
+#   NOTIFY_STATUS=SUCCESS NOTIFY_TEXT="Version 1.0.8 is live" bash ci/notify.sh
 #
-# NOTIFY_STATUS: SUCCESS | BLOCKED | ROLLED_BACK | MANUAL_ROLLBACK | ROLLBACK_FAILED
+# Runs in the build pod's "tools" container (Jenkinsfile, post section of the
+# stage "CI/CD"), in the workspace (git, python3 and curl are installed there).
+# NOTIFY_STATUS: SUCCESS | BLOCKED | ROLLED_BACK | ROLLBACK_FAILED
 # Needs SLACK_WEBHOOK_URL - Jenkins provides it from the 'slack-webhook' credential.
-# Optional NOTIFY_COMMIT_LABEL renames the "Commit" field (the rollback job uses it).
+# The "Version" field comes from VERSION (set by the pipeline in stage "Prepare").
 #
 # Never fails the build: a Slack outage must not break a deployment.
 set -uo pipefail
@@ -16,7 +18,6 @@ case "${NOTIFY_STATUS:-}" in
   SUCCESS)         color="#2eb886"; title=":white_check_mark: Deployed" ;;
   BLOCKED)         color="#d00000"; title=":no_entry: Blocked - nothing was deployed" ;;
   ROLLED_BACK)     color="#f2a900"; title=":warning: Deploy failed - automatically rolled back" ;;
-  MANUAL_ROLLBACK) color="#439fe0"; title=":leftwards_arrow_with_hook: Manual rollback done" ;;
   ROLLBACK_FAILED) color="#d00000"; title=":rotating_light: Deploy AND rollback failed - manual action needed" ;;
   *)               color="#808080"; title="${NOTIFY_STATUS:-Pipeline result}" ;;
 esac
@@ -44,8 +45,8 @@ print(json.dumps({
         "text": esc(env("NOTIFY_TEXT", "")),
         "fields": [
             {"title": "Build", "value": build, "short": True},
-            {"title": "Version", "value": env("IMAGE_TAG", "-") or "-", "short": True},
-            {"title": env("NOTIFY_COMMIT_LABEL", "Commit"), "value": esc(env("NOTIFY_COMMIT", "")), "short": False},
+            {"title": "Version", "value": env("VERSION", "-") or "-", "short": True},
+            {"title": "Commit", "value": esc(env("NOTIFY_COMMIT", "")), "short": False},
         ],
         "footer": "Jenkins - GitOps Galaxy",
     }],

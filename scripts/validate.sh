@@ -17,9 +17,15 @@
 #      by its AppProject (kind + namespace), as ArgoCD would check it
 #   6. ArgoCD RBAC: the rendered policy passes "argocd admin settings rbac
 #      validate" and every allowed/denied case of scripts/demo/argocd-rbac.sh
+#   7. Pipeline: Jenkinsfile Groovy syntax, names that must match between the
+#      Jenkinsfile, jenkins-casc.yaml, build-agent-pod.yaml and the Image
+#      Updater config, ci/next-version.sh cases, and ci/gitops.sh against a
+#      throw-away local Git repository (reads, ignoreTags + spec.info commits;
+#      the edited files must pass kubeconform -strict)
 # Needs network access to download schemas and the pinned charts (read only).
-# Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform);
-# python3 with PyYAML; yamllint and shellcheck (those two are skipped if missing).
+# Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform;
+# groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
+# git; yamllint and shellcheck (those two are skipped if missing).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -217,10 +223,102 @@ try "allowed/denied cases (scripts/demo/argocd-rbac.sh --policy-file)" \
 echo "      $(grep -c '^PASS' "$TMP/rbac.log" || true) cases passed"
 grep '^FAIL' "$TMP/rbac.log" || true
 
+# --- 7. Pipeline ---------------------------------------------------------------------------
+section "7. Pipeline: Jenkinsfile and ci/ scripts"
+if command -v groovy-syntax >/dev/null; then
+  try "Jenkinsfile: Groovy syntax (groovy-syntax)" groovy-syntax Jenkinsfile
+else
+  skip "Jenkinsfile Groovy syntax: groovy-syntax not installed (scripts/install-tools.sh --groovy)"
+fi
+
+# Names that must match between files - a mismatch would only fail at run time.
+pipeline_names() {
+  python3 - <<'PY'
+import re, yaml
+jf = open("Jenkinsfile").read()
+casc = yaml.safe_load(yaml.safe_load(open("manifests/cicd/jenkins-casc.yaml"))["data"]["casc.yaml"])
+creds = {c[k]["id"] for d in casc["credentials"]["system"]["domainCredentials"] for c in d["credentials"] for k in c}
+containers = {c["name"] for c in yaml.safe_load(open("ci/build-agent-pod.yaml"))["spec"]["containers"]}
+iu = yaml.safe_load(open("argocd/image-updater/values.yaml"))["config"]
+env = dict(re.findall(r"^\s+([A-Z_0-9]+)\s+= '([^']*)'", jf, re.M))
+bots = env["BOT_AUTHORS"].split(",")
+errors = []
+for cid in sorted(set(re.findall(r"credentialsId: '([^']+)'", jf)) - creds):
+    errors.append(f"credential '{cid}' is used in the Jenkinsfile but not defined in jenkins-casc.yaml")
+for c in sorted(set(re.findall(r"container\('([^']+)'\)", jf)) - containers):
+    errors.append(f"container '{c}' is used in the Jenkinsfile but missing in ci/build-agent-pod.yaml")
+if env["BOT_NAME"] not in bots:
+    errors.append("BOT_NAME is not in BOT_AUTHORS (the pipeline's own commits would start builds)")
+if iu["git.user"] not in bots:
+    errors.append(f"Image Updater git.user '{iu['git.user']}' is not in BOT_AUTHORS")
+if "[skip ci]" not in iu["git.commit-message-template"].splitlines()[0]:
+    errors.append("the Image Updater commit title has no [skip ci]")
+for e in errors:
+    print("   ", e)
+raise SystemExit(1 if errors else 0)
+PY
+}
+try "names match: credentials, containers, bot authors, [skip ci] in the Image Updater commit title" pipeline_names
+
+next_version_cases() {
+  printf '%s\n' 1.0.0 1.0.7 1.1.0 latest ci-build-3 2.0.0 > "$TMP/tags.txt"
+  printf '%s\n' 1.0.9 > "$TMP/ignored.txt"
+  [[ "$(bash ci/next-version.sh 1.0 "$TMP/tags.txt" "$TMP/ignored.txt" 2>/dev/null)" == "1.0.10" ]] \
+    && [[ "$(bash ci/next-version.sh 1.0 "$TMP/tags.txt" 2>/dev/null)" == "1.0.8" ]] \
+    && [[ "$(bash ci/next-version.sh 3.1 "$TMP/tags.txt" 2>/dev/null)" == "3.1.0" ]]
+}
+try "ci/next-version.sh: skips Docker Hub tags + ignoreTags, ignores non-X.Y.Z tags" next_version_cases
+
+# ci/gitops.sh against a local copy of the three files it reads/writes (from
+# this working tree), served as a bare repository - no network, no Gitea.
+# Runs in a subshell ( ... ): its exported test variables stay inside.
+gitops_cases() (
+  local work="$TMP/gitops-work" bare="$TMP/gitops-bare.git" f out
+  rm -rf "$work" "$bare" "$TMP/gitops-clone"
+  for f in argocd/apps/app-dev.yaml argocd/image-updater/app-dev.yaml charts/gitops-galaxy/values-dev-images.yaml; do
+    mkdir -p "$work/$(dirname "$f")"; cp "$f" "$work/$f"
+  done
+  git -C "$work" init --quiet -b main
+  git -C "$work" -c user.name=test -c user.email=test@test add .
+  git -C "$work" -c user.name=test -c user.email=test@test commit --quiet -m "start"
+  git clone --quiet --bare "$work" "$bare"
+  export REPO_URL="file://$bare" GIT_USERNAME=unused GIT_PASSWORD=unused \
+         BOT_NAME=jenkins-gitops-galaxy BOT_EMAIL=jenkins@gitops-galaxy.local GITOPS_DIR="$TMP/gitops-clone"
+  local tags
+  tags="$(grep -o 'tag: "[^"]*"' charts/gitops-galaxy/values-dev-images.yaml | cut -d'"' -f2 | xargs)"
+  [[ "$(bash ci/gitops.sh line)" == "1.0" ]] || { echo "    line"; return 1; }
+  [[ "$(bash ci/gitops.sh images)" == "$tags" ]] || { echo "    images"; return 1; }
+  [[ -z "$(bash ci/gitops.sh ignored)" ]] || { echo "    ignored (expected empty)"; return 1; }
+  bash ci/gitops.sh record --build "#1 version 9.9.1" --result "FAILED: 9.9.1 - rolling back" \
+    --message "ci(jenkins): test ignore" --ignore 9.9.1 >/dev/null 2>&1 || { echo "    record 1"; return 1; }
+  bash ci/gitops.sh record --build "#2 version 9.9.2" --result "FAILED: 9.9.2 - rolled back to ${tags%% *}" \
+    --message "ci(jenkins): test ignore 2" --ignore 9.9.2 >/dev/null 2>&1 || { echo "    record 2"; return 1; }
+  out="$(bash ci/gitops.sh record --build "#2 version 9.9.2" --result "FAILED: 9.9.2 - rolled back to ${tags%% *}" \
+    --message "again" --ignore 9.9.2 2>&1)"
+  grep -q "nothing changed" <<<"$out" || { echo "    record 3 should change nothing"; return 1; }
+  [[ "$(bash ci/gitops.sh ignored | xargs)" == "9.9.2 9.9.1" ]] || { echo "    ignoreTags after record"; return 1; }
+  [[ "$(git -C "$bare" log -1 --format='%an|%s' main)" == "jenkins-gitops-galaxy|ci(jenkins): test ignore 2 [skip ci]" ]] \
+    || { echo "    commit author/title: $(git -C "$bare" log -1 --format='%an|%s' main)"; return 1; }
+  [[ "$(bash ci/gitops.sh wait-images "${tags%% *}" 5 2>/dev/null | cut -d' ' -f1)" == "${tags%% *}" ]] || { echo "    wait-images"; return 1; }
+  ! bash ci/gitops.sh wait-images "!${tags%% *}" 0 >/dev/null 2>&1 || { echo "    wait-images ! should time out"; return 1; }
+  # The edited files must still be valid objects (strict schemas).
+  git -C "$bare" show main:argocd/image-updater/app-dev.yaml > "$TMP/iu-edited.yaml"
+  git -C "$bare" show main:argocd/apps/app-dev.yaml > "$TMP/app-edited.yaml"
+  kconform -schema-location "$TMP/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" "$TMP/iu-edited.yaml" >/dev/null \
+    || { echo "    edited ImageUpdater fails kubeconform"; return 1; }
+  kconform -schema-location default -schema-location "$CRD_SCHEMAS" "$TMP/app-edited.yaml" >/dev/null \
+    || { echo "    edited Application fails kubeconform"; return 1; }
+  if command -v yamllint >/dev/null; then
+    yamllint -s -c .yamllint.yaml "$TMP/iu-edited.yaml" "$TMP/app-edited.yaml" || { echo "    edited files fail yamllint"; return 1; }
+  fi
+)
+try "ci/gitops.sh: reads, ignoreTags + spec.info commits ([skip ci], bot author, retry-safe), edited files valid" \
+  gitops_cases
+
 # --- Live (optional) ---------------------------------------------------------------------
 if [[ "${1:-}" == "--live" ]]; then
   section "Live, read-only (kubectl/argocd connected to the cluster)"
-  for demo in argocd-status.sh argocd-rbac.sh db-status.sh image-updater-status.sh; do
+  for demo in argocd-status.sh argocd-rbac.sh db-status.sh image-updater-status.sh jenkins-status.sh; do
     try "scripts/demo/$demo" bash "scripts/demo/$demo"
   done
 fi

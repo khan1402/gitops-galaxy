@@ -17,6 +17,17 @@ metadata:
   annotations:
     argocd.argoproj.io/sync-wave: "2"     # after cluster-base (namespace + quota)
 spec:
+  # Requirement: the CI/CD pipeline manages this Application resource.
+  # Jenkins rewrites the two values below after every pipeline run and
+  # commits them to Git (ci/gitops.sh record); the root app then applies the
+  # changed Application. ArgoCD shows them in the UI (app details -> Info)
+  # and in "argocd app get app-dev". Jenkins finds the lines by their
+  # "name:" - keep the format (name line, then value line).
+  info:
+    - name: Pipeline build
+      value: "none yet"
+    - name: Pipeline result
+      value: "none yet"
   # Requirement: app deployed through an AppProject that limits source,
   # destinations and resource kinds (argocd/projects/gitops-galaxy.yaml).
   project: gitops-galaxy

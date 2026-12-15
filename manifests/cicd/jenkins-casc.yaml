@@ -74,9 +74,27 @@ data:
               - usernamePassword:
                   scope: GLOBAL
                   id: "gitea"
-                  description: "Gitea - read the repository"
+                  description: "Gitea - read the repository (checkout, polling, reads of main)"
                   username: "${readFile:/var/jenkins_secrets/GITEA_USERNAME}"
                   password: "${readFile:/var/jenkins_secrets/GITEA_TOKEN}"
+              # Separate token with repository WRITE: used only for the
+              # pipeline's own commits (ignoreTags, spec.info - ci/gitops.sh record).
+              - usernamePassword:
+                  scope: GLOBAL
+                  id: "gitea-write"
+                  description: "Gitea - pipeline commits (ignoreTags, spec.info)"
+                  username: "${readFile:/var/jenkins_secrets/GITEA_USERNAME}"
+                  password: "${readFile:/var/jenkins_secrets/JENKINS_GIT_WRITE_TOKEN}"
+              # Token of the ArgoCD user "ci" (get + sync on gitops-galaxy/*,
+              # get on bootstrap/root). Made by scripts/create-ci-token.sh in
+              # the Secret cicd/jenkins-argocd-token. Before that script ran,
+              # the file is missing and this credential is empty (JCasC logs a
+              # warning); the pipeline then stops in "Prepare" with a clear message.
+              - string:
+                  scope: GLOBAL
+                  id: "argocd-ci-token"
+                  description: "ArgoCD - token of the local user ci"
+                  secret: "${readFile:/var/jenkins_secrets/ARGOCD_CI_TOKEN}"
               - string:
                   scope: GLOBAL
                   id: "slack-webhook"
@@ -84,16 +102,33 @@ data:
                   secret: "${readFile:/var/jenkins_secrets/SLACK_WEBHOOK_URL}"
 
     # The job itself (Job DSL). Its steps live in the Jenkinsfile in Git.
+    # Parameters and the trigger are defined HERE only (the Jenkinsfile has no
+    # "parameters"/"triggers" block), so this file stays the one place for them.
     jobs:
       - script: |
           pipelineJob('gitops-galaxy') {
-            description('Tests, builds (Kaniko) and scans (Trivy) the app. Started by hand until the GitOps Jenkinsfile exists.')
-            // NO SCM polling trigger for now: the Jenkinsfile is still the old
-            // version that deploys with kubectl. With polling on, Jenkins would
-            // start it within a minute (a job with no build yet is built at the
-            // first poll): pushes git-SHA image tags, fails at the deploy stage,
-            // posts to Slack. The trigger comes back together with the new
-            // Jenkinsfile (Prompt 2).
+            description('GitOps pipeline: test, build, scan, publish X.Y.Z; Image Updater + ArgoCD deploy app-dev; ' +
+                        'automatic rollback through ignoreTags. Steps: Jenkinsfile in Git.')
+            parameters {
+              booleanParam('DEMO_BROKEN', false,
+                           'Publish a version that crashes at start (crane mutate --cmd) to show the automatic rollback.')
+            }
+            properties {
+              pipelineTriggers {
+                triggers {
+                  // Polling: Gitea (school server) cannot reach this Jenkins
+                  // on a private home network, so no webhook. Every minute
+                  // Jenkins asks Gitea for the newest commit of main (one small
+                  // "git ls-remote" request); a new commit starts a build, and
+                  // the loop guard in the Jenkinsfile skips bot-only commits.
+                  // 1 minute is the shortest cron interval; "H" is not used
+                  // so the demo timing is predictable.
+                  pollSCM {
+                    scmpoll_spec('* * * * *')
+                  }
+                }
+              }
+            }
             definition {
               cpsScm {
                 scm {
@@ -106,7 +141,11 @@ data:
                   }
                 }
                 scriptPath('Jenkinsfile')
-                lightweight(true)
+                // false = Jenkins loads the Jenkinsfile with a full checkout on
+                // the controller (no build pod needed). That checkout records
+                // the build's change log (new commits, authors, messages)
+                // BEFORE any pod starts - the loop guard reads it there.
+                lightweight(false)
               }
             }
           }

@@ -9,8 +9,9 @@
 # Only the Jenkins CONTROLLER gets rights: it starts and removes build pods in
 # "cicd". The build pods (ServiceAccount "jenkins-agent") get NONE: they never
 # deploy with kubectl. A pipeline changes Git, and ArgoCD deploys from Git;
-# the pipeline talks to ArgoCD through the argocd CLI with a scoped ArgoCD
-# token, which is checked by ArgoCD RBAC, not by Kubernetes RBAC.
+# the pipeline talks to ArgoCD through the argocd CLI with the token of the
+# ArgoCD user "ci" (scripts/create-ci-token.sh), which is checked by ArgoCD
+# RBAC (argocd/install/values.yaml), not by Kubernetes RBAC.
 #
 # Check it any time (WSL laptop):
 #   kubectl auth can-i create pods -n cicd --as=system:serviceaccount:cicd:jenkins             # yes

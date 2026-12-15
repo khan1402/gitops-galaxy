@@ -7,6 +7,11 @@
 # No cluster-wide kinds: Jenkins' volume (PV) and StorageClass belong to
 # "cluster-base". The Role/RoleBinding below only give Jenkins rights INSIDE
 # cicd (starting build pods) - Jenkins never deploys with kubectl.
+# Checked for the GitOps pipeline (Group 4): it needs no new kind here. The
+# build pods are created by the Jenkins controller at run time, not by ArgoCD
+# (not part of this project); the ArgoCD token Secret is made by
+# scripts/create-ci-token.sh, outside Git; the projected Secret volume is part
+# of the StatefulSet.
 apiVersion: argoproj.io/v1alpha1
 kind: AppProject
 metadata:

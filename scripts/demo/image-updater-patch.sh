@@ -34,7 +34,7 @@ WAIT_COMMIT=80      # max seconds for the Image Updater commit (interval 30 s + 
 WAIT_ROLLOUT=60     # max seconds for ArgoCD sync + rollout
 
 step "Starting point"
-state="$(kubectl get application app-dev -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+state="$(wait_synced_healthy app-dev)"
 verify "app-dev is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 current="$(dev_version)"
 constraint="$(kubectl get imageupdater "$IU_NAME" -n "$IU_NS" -o jsonpath='{.spec.applicationRefs[0].images[0].imageName}')"

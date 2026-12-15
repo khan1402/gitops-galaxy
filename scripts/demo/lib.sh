@@ -12,6 +12,8 @@
 #                   a failure is shown but does not stop the demo
 #   check RC "x"  - record one PASS/FAIL check (RC = 0 means pass)
 #   verify "x" cmd ... - run cmd and record PASS/FAIL from its exit code
+#   wait_synced_healthy APP [SEC] - wait (default 60 s) until an ArgoCD Application
+#                  is Synced/Healthy; prints its last state
 #   finish        - print the summary and the time taken; exit 1 if any check failed
 # Every demo must finish in 60 s or less; finish prints a warning if it did not.
 
@@ -64,6 +66,23 @@ verify() {
   if "$@"; then check 0 "$desc"; else check 1 "$desc"; fi
 }
 
+# wait_synced_healthy <app> [seconds]: wait until the ArgoCD Application is
+# Synced/Healthy (default max 60 s) and print its last "sync/health" state.
+# Used as the start check of demos: right after an earlier demo the rollout
+# may still be settling (Progressing), which is not a failure of this demo.
+wait_synced_healthy() {
+  local app="$1" timeout="${2:-60}" start=$SECONDS state
+  while true; do
+    state="$(kubectl get application "$app" -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}' 2>/dev/null || true)"
+    if [[ "$state" == "Synced/Healthy" ]] || (( SECONDS - start >= timeout )); then
+      echo "$state"
+      return 0
+    fi
+    printf '  %2d s  %s is %s - waiting (max %d s)\n' $((SECONDS - start)) "$app" "${state:-unknown}" "$timeout" >&2
+    sleep 3
+  done
+}
+
 # newest_pod <namespace> <label-selector>: name of the newest pod that is not
 # shutting down. Right after a rollout an old pod can still be terminating;
 # reading from it would show old values.
@@ -74,8 +93,18 @@ newest_pod() {
 }
 
 # page_versions <url>: the "Frontend X · Backend Y" line of the app page -
-# what a user really gets through the Ingress. Empty if the page is not reachable.
-page_versions() { curl -s -m 5 "$1" | grep -o 'Frontend [^<]*' | head -1 | sed 's/[[:space:]]*$//' || true; }
+# what a user really gets through the Ingress. One request can come back empty
+# for a moment (a dropped connection, a pod that is just being replaced), so it
+# tries up to 3 times, 2 s apart, and is empty only if all 3 tries fail.
+page_versions() {
+  local try line=""
+  for try in 1 2 3; do
+    line="$(curl -s -m 5 "$1" | grep -o 'Frontend [^<]*' | head -1 | sed 's/[[:space:]]*$//' || true)"
+    if [[ -n "$line" ]]; then break; fi
+    if (( try < 3 )); then sleep 2; fi
+  done
+  echo "$line"
+}
 
 # need <tool> ...: stop early with a clear message if a CLI tool is missing.
 need() {

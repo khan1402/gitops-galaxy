@@ -211,10 +211,11 @@ spec:
 # --- cicd: Jenkins controller + build pods --------------------------------------------
 # Worst case (numbers from manifests/cicd/statefulset.yaml and ci/build-agent-pod.yaml):
 #   Jenkins controller: 500m / 1Gi requested, 2 CPU / 2Gi limit
-#   one build pod     : 1.05 CPU / 1.4 GiB requested, 6.5 CPU / 5 GiB limit
-#                       (jnlp, tools, python, kaniko, trivy, k6 containers)
+#   one build pod     : 1.05 CPU / 1.44 GiB requested, 6.5 CPU / 5.25 GiB limit
+#                       (jnlp, tools, python, kaniko, trivy, crane, argocd
+#                       containers - ci/build-agent-pod.yaml)
 #   up to 2 build pods at once (containerCapStr: "2" in jenkins-casc.yaml)
-#   requests: 2.6 CPU / 3.8 GiB,  limits: 15 CPU / 12 GiB
+#   requests: 2.6 CPU / 3.9 GiB,  limits: 15 CPU / 12.5 GiB
 # The build pod limits are high because Kaniko and Trivy need bursts of CPU
 # for a short time; requests stay small.
 apiVersion: v1

@@ -33,7 +33,7 @@ WAIT_CHECK=50      # max seconds for one full Image Updater check after the push
 SETTLE=5           # a full check takes ~1-2 s; one that ENDS this late after the push began after it
 
 step "Starting point"
-state="$(kubectl get application app-dev -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+state="$(wait_synced_healthy app-dev)"
 verify "app-dev is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 current="$(dev_version)"
 major="${current%%.*}" minor_line="${current%.*}"

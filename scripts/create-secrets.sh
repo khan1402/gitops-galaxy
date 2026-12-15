@@ -8,7 +8,8 @@
 # printed and never passed on the command line.
 #
 # Creates:
-#   cicd/jenkins-secrets        Jenkins admin password, Gitea login, Slack webhook
+#   cicd/jenkins-secrets        Jenkins admin password, Gitea read login, Gitea
+#                               write token (pipeline commits), Slack webhook
 #   cicd/dockerhub-push         Docker Hub login for Kaniko
 #   database/galaxy-db-app-staging, galaxy-db-app-prod
 #                               passwords of the staging/prod database roles
@@ -19,6 +20,9 @@
 #   argocd/argocd-secret        password of the ArgoCD user "developer"
 #                               (only a bcrypt hash is stored, added to the
 #                               Secret the argo-cd chart created)
+# Not here: cicd/jenkins-argocd-token, the token of the ArgoCD user "ci". ArgoCD
+# generates it (nobody types it), so scripts/create-ci-token.sh makes it; this
+# script only reports whether it exists.
 #
 # Secrets are kept OUT of Git and out of ArgoCD on purpose. ArgoCD prunes only
 # resources it created itself (they carry its tracking annotation); Secrets
@@ -52,7 +56,7 @@ set -a
 . "$ENV_FILE"
 set +a
 
-required=(JENKINS_ADMIN_PASSWORD GITEA_USERNAME GITEA_TOKEN ARGOCD_REPO_USERNAME ARGOCD_REPO_TOKEN
+required=(JENKINS_ADMIN_PASSWORD GITEA_USERNAME GITEA_TOKEN JENKINS_GIT_WRITE_TOKEN ARGOCD_REPO_USERNAME ARGOCD_REPO_TOKEN
           ARGOCD_DEVELOPER_PASSWORD IMAGE_UPDATER_GIT_USERNAME IMAGE_UPDATER_GIT_TOKEN
           DOCKERHUB_USERNAME DOCKERHUB_TOKEN SLACK_WEBHOOK_URL)
 for name in "${required[@]}"; do
@@ -72,12 +76,13 @@ has_namespace() {
 }
 
 # --- cicd ---------------------------------------------------------------------------------
-echo "==> cicd/jenkins-secrets (admin password, Gitea login, Slack webhook)"
+echo "==> cicd/jenkins-secrets (admin password, Gitea read + write tokens, Slack webhook)"
 if has_namespace cicd; then
   kubectl create secret generic jenkins-secrets --namespace cicd \
     --from-file=JENKINS_ADMIN_PASSWORD=<(printf '%s' "$JENKINS_ADMIN_PASSWORD") \
     --from-file=GITEA_USERNAME=<(printf '%s' "$GITEA_USERNAME") \
     --from-file=GITEA_TOKEN=<(printf '%s' "$GITEA_TOKEN") \
+    --from-file=JENKINS_GIT_WRITE_TOKEN=<(printf '%s' "$JENKINS_GIT_WRITE_TOKEN") \
     --from-file=SLACK_WEBHOOK_URL=<(printf '%s' "$SLACK_WEBHOOK_URL") \
     --dry-run=client -o yaml | apply
 
@@ -89,6 +94,13 @@ if has_namespace cicd; then
     --type=kubernetes.io/dockerconfigjson \
     --from-file=.dockerconfigjson=<(printf '{"auths":{"https://index.docker.io/v1/":{"auth":"%s"}}}' "$AUTH") \
     --dry-run=client -o yaml | apply
+fi
+
+# The ArgoCD token for Jenkins: only reported here (see the header).
+if kubectl get secret jenkins-argocd-token --namespace cicd >/dev/null 2>&1; then
+  echo "==> cicd/jenkins-argocd-token exists (ArgoCD user ci) - renew it with scripts/create-ci-token.sh"
+else
+  echo "==> cicd/jenkins-argocd-token MISSING - run scripts/create-ci-token.sh (needs ArgoCD + admin login)"
 fi
 
 # --- database -------------------------------------------------------------------------------

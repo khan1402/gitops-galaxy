@@ -2,7 +2,8 @@
 # install-tools.sh - install the pinned command-line tools for this project.
 #
 # Runs on the WSL laptop as your normal user (no sudo):
-#   bash scripts/install-tools.sh
+#   bash scripts/install-tools.sh             the CLI tools below
+#   bash scripts/install-tools.sh --groovy    + the offline Jenkinsfile syntax check
 #
 # Installs into ~/.local/bin:
 #   kubectl      - talks to the Kubernetes API (same minor version as the cluster)
@@ -12,6 +13,11 @@
 #   crane        - copies/changes container images directly in the registry
 #                  (no Docker needed): the Image Updater demos push test
 #                  versions with it
+#   groovy-syntax  - (only with --groovy) checks the Jenkinsfile's Groovy syntax
+#                  offline, used by scripts/validate.sh. Needs Java: a Temurin
+#                  JRE 21 and the Groovy 4 jar go to ~/.local/share/groovy-check
+#                  (about 60 MB). Jenkins' own linter checks the declarative
+#                  structure live (scripts/demo/jenkins-status.sh).
 #
 # Every download is checked against the SHA-256 checksum the project publishes,
 # so a broken or changed download is never installed.
@@ -26,6 +32,12 @@ HELM_VERSION=v4.3.3           # Helm 4 = current stable major version
 ARGOCD_VERSION=v3.6.6         # must match the ArgoCD server (argocd/install/values.yaml)
 KUBECONFORM_VERSION=v0.8.0
 CRANE_VERSION=v0.22.1         # go-containerregistry (latest release, 2026-09-04)
+# --groovy only (checked 2026-12-15): Temurin JRE + Groovy jar from Maven Central
+JRE_RELEASE=jdk-21.0.13.1+2
+JRE_FILE=OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz
+JRE_SHA256=18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0
+GROOVY_VERSION=4.0.33
+GROOVY_SHA512=ee9e9dff920e26d333121f21c6f01c11c72096f3610a206102c12b13319ee08aa3ee6e6451616b3c4731ea1560a03141daa4e0ba4fc96e5a529d3cdd78536067
 
 BIN_DIR="$HOME/.local/bin"
 TMP="$(mktemp -d)"
@@ -113,6 +125,47 @@ else
   verify "$TMP/$file" "$(awk -v f="$file" '$2 == f {print $1}' "$TMP/crane.sums")"
   tar -xzf "$TMP/$file" -C "$TMP" crane
   install -m 0755 "$TMP/crane" "$BIN_DIR/crane"
+fi
+
+# --- groovy-syntax (optional) ------------------------------------------------------------
+if [[ "${1:-}" == "--groovy" ]]; then
+  GDIR="$HOME/.local/share/groovy-check"
+  jar="$GDIR/groovy-$GROOVY_VERSION.jar"
+  mkdir -p "$GDIR"
+  if [[ -x "$GDIR/$JRE_RELEASE-jre/bin/java" ]]; then
+    echo "==> JRE $JRE_RELEASE already installed - skipped"
+  else
+    echo "==> JRE $JRE_RELEASE (Temurin)"
+    download "https://github.com/adoptium/temurin21-binaries/releases/download/${JRE_RELEASE/+/%2B}/$JRE_FILE" "$TMP/jre.tar.gz"
+    verify "$TMP/jre.tar.gz" "$JRE_SHA256"
+    tar -xzf "$TMP/jre.tar.gz" -C "$GDIR"
+  fi
+  if [[ -f "$jar" ]] && echo "$GROOVY_SHA512  $jar" | sha512sum --check --quiet - 2>/dev/null; then
+    echo "==> Groovy $GROOVY_VERSION already installed - skipped"
+  else
+    echo "==> Groovy $GROOVY_VERSION (jar)"
+    download "https://repo1.maven.org/maven2/org/apache/groovy/groovy/$GROOVY_VERSION/groovy-$GROOVY_VERSION.jar" "$TMP/groovy.jar"
+    echo "$GROOVY_SHA512  $TMP/groovy.jar" | sha512sum --check --quiet - \
+      || { echo "ERROR: checksum mismatch for groovy.jar - not installed"; exit 1; }
+    install -m 0644 "$TMP/groovy.jar" "$jar"
+  fi
+  # Parse only (phase CONVERSION): syntax errors fail; Jenkins step names,
+  # which plain Groovy does not know, are not checked here.
+  # shellcheck disable=SC2016  # ${args[0]} is Groovy code, not a shell variable
+  printf '%s\n' \
+    'import org.codehaus.groovy.control.CompilationUnit' \
+    'import org.codehaus.groovy.control.Phases' \
+    'def cu = new CompilationUnit()' \
+    'cu.addSource(new File(args[0]))' \
+    'cu.compile(Phases.CONVERSION)' \
+    'println "Groovy syntax OK: ${args[0]}"' > "$GDIR/syntax.groovy"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    '# groovy-syntax <file> - Groovy syntax check (from scripts/install-tools.sh --groovy)' \
+    "exec \"$GDIR/$JRE_RELEASE-jre/bin/java\" -cp \"$jar\" groovy.ui.GroovyMain \"$GDIR/syntax.groovy\" \"\$@\"" \
+    > "$TMP/groovy-syntax"
+  install -m 0755 "$TMP/groovy-syntax" "$BIN_DIR/groovy-syntax"
+  echo "==> groovy-syntax installed: $BIN_DIR/groovy-syntax"
 fi
 
 # --- PATH check -----------------------------------------------------------------------------

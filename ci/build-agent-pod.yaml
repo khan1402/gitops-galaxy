@@ -1,11 +1,16 @@
 # build-agent-pod.yaml - template for ONE build pod (used by the Jenkinsfile).
 #
-# Jenkins creates a fresh pod from this for every build and deletes it after.
+# Jenkins creates a fresh pod from this in the namespace cicd for every
+# pipeline run and deletes it afterwards (stage "CI/CD" of the Jenkinsfile).
 # Each container is one tool; Jenkins runs each step in the container named
 # by container('...') in the Jenkinsfile. They share the workspace (the
 # checked-out repo), which the Kubernetes plugin adds automatically.
 #
 # "command: cat" + "tty: true" keeps a container idle, waiting for steps.
+# Every image is pinned. Images that are already on the node (the argocd
+# image is the one ArgoCD itself runs) cost no download and no extra disk.
+# Containers that run steps as non-root use UID 1000 like the jnlp agent:
+# Jenkins writes each step's control files into the workspace (owned by 1000).
 apiVersion: v1
 kind: Pod
 metadata:
@@ -13,23 +18,25 @@ metadata:
     app.kubernetes.io/name: jenkins-agent
     app.kubernetes.io/part-of: gitops-galaxy
 spec:
-  serviceAccountName: jenkins-agent         # no Kubernetes API rights (rbac.yaml)
+  serviceAccountName: jenkins-agent         # no Kubernetes API rights, no token (rbac.yaml)
   enableServiceLinks: false
   securityContext:
     seccompProfile:
       type: RuntimeDefault
   containers:
-    # Jenkins' own agent process (image filled in by the Kubernetes plugin).
-    # Also does the git checkout.
+    # Jenkins' own agent process (image filled in by the Kubernetes plugin,
+    # matching its version). Also does the git checkout of the build commit.
     - name: jnlp
       resources:
         requests: { cpu: 100m, memory: 256Mi }
         limits: { cpu: "1", memory: 512Mi }
 
-    # kubectl, bash, curl, python3: deploy, smoke test, Slack.
-    # Tools are installed at the start of the build (Jenkinsfile, Version stage).
+    # bash, git, curl, jq, python3 + PyYAML: Git reads/writes (ci/gitops.sh),
+    # version choice, health check, Slack. Installed with apk at the start of
+    # the build (stage "Prepare"), which needs root - this container has no
+    # secrets mounted and no Kubernetes token.
     - name: tools
-      image: alpine:3.22
+      image: alpine:3.25.0
       command: ["cat"]
       tty: true
       resources:
@@ -55,25 +62,28 @@ spec:
         requests: { cpu: 200m, memory: 256Mi }
         limits: { cpu: "1", memory: 1Gi }
 
-    # Builds images WITHOUT a Docker daemon and pushes them to Docker Hub.
+    # Builds images WITHOUT a Docker daemon, into a tar file in the workspace
+    # (--no-push): nothing reaches Docker Hub before tests and scan passed.
+    # v1.24.0 is the last release (the project was archived in 2025); the
+    # "-debug" variant includes the shell Jenkins needs to run steps.
     # Kaniko must run as root inside its container (it unpacks image layers),
     # which is why the "cicd" namespace is "baseline", not "restricted".
     # It is NOT privileged and has no access to the node.
     - name: kaniko
-      image: gcr.io/kaniko-project/executor:debug   # "debug" = includes a shell for Jenkins
+      image: gcr.io/kaniko-project/executor:v1.24.0-debug
       command: ["/busybox/cat"]
       tty: true
       resources:
         requests: { cpu: 500m, memory: 512Mi }
         limits: { cpu: "2", memory: 2Gi }
       volumeMounts:
-        - name: docker-config
+        - name: docker-config              # Docker Hub login for pulling base images
           mountPath: /kaniko/.docker
           readOnly: true
 
-    # Scans the pushed images for known vulnerabilities. Non-root.
+    # Scans the built image tars for known vulnerabilities. Non-root.
     - name: trivy
-      image: aquasec/trivy:latest       # latest = newest vulnerability rules; pin in production
+      image: aquasec/trivy:0.77.0
       command: ["cat"]
       tty: true
       env:
@@ -92,11 +102,39 @@ spec:
         requests: { cpu: 100m, memory: 256Mi }
         limits: { cpu: "1", memory: 1Gi }
 
-    # Load test through the Ingress. Non-root, as UID 1000 like the jnlp agent:
-    # Jenkins writes each step's control files into the workspace (owned by
-    # 1000), so every container that runs steps must be able to write there.
-    - name: k6
-      image: grafana/k6:latest
+    # crane: lists tags on Docker Hub, pushes the scanned tars, and (only for
+    # DEMO_BROKEN) changes the start command of a pushed image. "debug" =
+    # with a busybox shell for Jenkins. Non-root; the Docker Hub login is a
+    # read-only file from the dockerhub-push Secret.
+    - name: crane
+      image: gcr.io/go-containerregistry/crane/debug:v0.22.1
+      command: ["/busybox/cat"]
+      tty: true
+      env:
+        - name: HOME
+          value: /tmp
+        - name: DOCKER_CONFIG
+          value: /docker-config
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: 500m, memory: 256Mi }
+      volumeMounts:
+        - name: docker-config
+          mountPath: /docker-config
+          readOnly: true
+
+    # argocd CLI (ci/argocd.sh), the same version as the ArgoCD server. Talks
+    # to argocd-server inside the cluster with the scoped "ci" token - never
+    # to the Kubernetes API. Runs as 1000 (the image's own user is 999).
+    - name: argocd
+      image: quay.io/argoproj/argocd:v3.6.6
       command: ["cat"]
       tty: true
       env:
@@ -110,12 +148,12 @@ spec:
         capabilities:
           drop: [ALL]
       resources:
-        requests: { cpu: 100m, memory: 64Mi }
-        limits: { cpu: "1", memory: 256Mi }
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { cpu: 500m, memory: 256Mi }
 
   volumes:
-    # Docker Hub login for Kaniko - the Secret mounted as a FILE:
-    # /kaniko/.docker/config.json (created by scripts/create-secrets.sh)
+    # Docker Hub login - the Secret mounted as a FILE config.json
+    # (created by scripts/create-secrets.sh).
     - name: docker-config
       secret:
         secretName: dockerhub-push

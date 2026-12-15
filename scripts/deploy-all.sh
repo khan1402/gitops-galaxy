@@ -20,6 +20,9 @@
 #      from Git, wave by wave: cluster-base, cnpg-operator, database + app-dev,
 #      jenkins + image-updater (last)
 #   6. Wait until every Application is Synced and Healthy
+# Afterwards (once, needs an admin login to ArgoCD): scripts/create-ci-token.sh
+# - the token of the ArgoCD user "ci" for the Jenkins pipeline. ArgoCD makes
+# it, so it can only exist after ArgoCD runs; Jenkins starts without it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -73,5 +76,8 @@ Everything is deployed and managed by ArgoCD.
   ArgoCD UI : http://argocd.192.168.0.122.nip.io/
   Jenkins   : http://jenkins.192.168.0.122.nip.io/
   App (dev) : http://app-dev.192.168.0.122.nip.io/
+Next (once): the ArgoCD token for Jenkins
+  argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username admin
+  bash scripts/create-ci-token.sh
 Checks    : bash scripts/validate.sh --live
 EOF

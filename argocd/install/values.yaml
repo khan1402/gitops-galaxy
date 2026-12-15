@@ -75,6 +75,11 @@ configs:
     # values.yaml). A token nobody uses would only be a credential that can leak.
     accounts.image-updater: apiKey
 
+    # Local user "ci": the Jenkins pipeline. API key only (no UI login).
+    # Its token is made by scripts/create-ci-token.sh (stored only in the
+    # Secret cicd/jenkins-argocd-token, never in Git); role ci in configs.rbac.
+    accounts.ci: apiKey
+
     # No "exec" terminal into pods from the UI.
     exec.enabled: false
 
@@ -124,7 +129,6 @@ configs:
     # Rules: p, <subject>, <resource>, <action>, <project>/<object>, allow|deny
     #        g, <user>, <role>   (gives a role to a user)
     # Built in and not listed here: user "admin" has role:admin (everything).
-    # User "ci" (Jenkins) comes with the pipeline (Group 4).
     policy.csv: |
       # developer: read-only on the gitops-galaxy project's applications -
       # see them, their resources and pod logs. No sync, no delete, no edit,
@@ -139,6 +143,14 @@ configs:
       p, role:image-updater, applications, get, gitops-galaxy/*, allow
       p, role:image-updater, applications, update, gitops-galaxy/*, allow
       g, image-updater, role:image-updater
+      # ci (Jenkins pipeline): read, refresh (= get) and sync the
+      # gitops-galaxy applications, and read/refresh the root app so a
+      # pipeline commit to argocd/apps/ is picked up at once. No update,
+      # create or delete: Applications change only through Git.
+      p, role:ci, applications, get, gitops-galaxy/*, allow
+      p, role:ci, applications, sync, gitops-galaxy/*, allow
+      p, role:ci, applications, get, bootstrap/root, allow
+      g, ci, role:ci
     # Policies match with glob patterns (e.g. gitops-galaxy/*).
     policy.matchMode: glob
 

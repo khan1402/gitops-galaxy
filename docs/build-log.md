@@ -566,12 +566,158 @@ Sources: docs/user-guide/helm.md and the hook code in
   image-updater-status.sh checks the same and waits up to 60 s for the
   Deployment and up to 45 s for the first check cycle; image-updater-patch.sh
   prints the last result line when no commit arrives.
+- **Problem (live test):** image-updater-ignore.sh, run ~70 s after the patch
+  demo, failed its START check "app-dev is Synced/Healthy" (Synced/Progressing:
+  the previous rollout was still settling); all real checks passed.
+  **Fix:** `wait_synced_healthy` in lib.sh - the start check waits up to 60 s
+  for Synced/Healthy before it fails. Used by every demo with this start
+  check: image-updater-patch/-ignore, argocd-prune-last, argocd-drift,
+  jenkins-run, jenkins-rollback.
+- **Problem (live test):** one image-updater-ignore.sh run got an EMPTY page
+  in its final page check (a single failed curl request), so the check failed
+  although Git, the cluster and the page were all unchanged.
+  **Fix:** `page_versions` in lib.sh retries up to 3 times, 2 s apart, before
+  it returns an empty result. Every demo reads the page through this function.
 
 ### Open points for Group 4
 - The pipeline adds a rolled-back version to `ignoreTags` in
   argocd/image-updater/app-dev.yaml; the next free patch already skips it.
-- Unknown until live: whether the helmvalues write-back keeps the header
-  comment of values-dev-images.yaml (the file is small on purpose).
+- Checked live: the helmvalues write-back keeps the header comment of
+  values-dev-images.yaml.
+
+---
+
+## Group 4 - Jenkins GitOps CI/CD pipeline
+
+### Did
+- **Jenkinsfile rewritten** (GitOps; no kubectl anywhere):
+  loop guard -> prepare (next free X.Y.Z) -> test + Kaniko build + Trivy DB
+  download (in parallel) -> Trivy scan -> publish (crane) -> wait for the
+  Image Updater's Git commit -> ArgoCD sync + watch -> health check through
+  the Ingress -> record the result in the Application app-dev (Git).
+  Failure after publish -> **rollback**: the version goes into `ignoreTags`
+  (Git commit), the Image Updater writes the previous version back, ArgoCD
+  deploys it, health check again; the build ends FAILED with
+  "ROLLBACK SUCCEEDED". Slack: SUCCESS / BLOCKED / ROLLED_BACK / ROLLBACK_FAILED.
+- **ci/ scripts** (each with a header, run in a named build-pod container):
+  `gitops.sh` (all Git reads/writes: version line, ignoreTags, tags on main,
+  wait for the updater, commit ignoreTags + spec.info with push retries),
+  `next-version.sh`, `argocd.sh` (whoami, refresh, deploy, wait-info).
+  `scripts/smoke-test.sh` got an optional Host header (SMOKE_HOST).
+  `ci/load-test.js` removed (no load-test stage, decision 4 of the design).
+- **Build pod** (ci/build-agent-pod.yaml): every image pinned (alpine 3.25.0,
+  kaniko v1.24.0-debug, trivy 0.77.0, crane/debug v0.22.1, argocd v3.6.6);
+  k6 removed; new containers `crane` and `argocd`; quota comment updated.
+- **ArgoCD user `ci`** (apiKey) + role `ci`: get + sync on `gitops-galaxy/*`,
+  get on `bootstrap/root`. 14 allowed/denied cases added to argocd-rbac.sh
+  (now 42 cases). Token: `scripts/create-ci-token.sh` (admin login) ->
+  Secret cicd/jenkins-argocd-token -> Jenkins credential `argocd-ci-token`.
+- **Jenkins (JCasC)**: credentials `gitea-write` (new JENKINS_GIT_WRITE_TOKEN)
+  and `argocd-ci-token`; job with parameter DEMO_BROKEN, **pollSCM every
+  minute**, `lightweight(false)`. The StatefulSet mounts both Secrets in one
+  folder (projected volume; the token Secret is optional at start).
+- **spec.info in argocd/apps/app-dev.yaml** ("Pipeline build", "Pipeline
+  result"): written by the pipeline, applied by the root app.
+- **Demos**: jenkins-status.sh (~15 s, incl. Jenkins' own Jenkinsfile linter),
+  jenkins-run.sh [--commit], jenkins-rollback.sh, jenkins-loop-guard.sh --push;
+  helpers in jenkins-lib.sh. argocd-prune-last.sh commits with `[skip ci]`.
+- **validate.sh section 7**: Groovy syntax (groovy-syntax from
+  `install-tools.sh --groovy`), names that must match across files, next-version
+  cases, gitops.sh against a throw-away local repository (edited files must
+  pass kubeconform -strict and yamllint).
+
+### Decisions
+- **One writer per file (kept from the design).** The Image Updater is the
+  only writer of the tags. Jenkins writes ignoreTags (argocd/image-updater/
+  app-dev.yaml) and spec.info (argocd/apps/app-dev.yaml) only.
+- **Images reach Docker Hub only after tests + scan.** Kaniko builds into a
+  tar file (`--no-push`), Trivy scans the tar, crane pushes. Reason: any new
+  1.0.x tag on Docker Hub is deployed by the Image Updater - a tag pushed
+  before the scan could go live even if the scan fails.
+- **DEMO_BROKEN**: the built image is pushed as `ci-build-<N>` (not X.Y.Z, so
+  the updater ignores it); X.Y.Z is a copy with `crane mutate --cmd` that
+  exits at once. App code and Dockerfiles stay untouched.
+- **Failure detection** (ci/argocd.sh deploy, checked in the v3.6.6 source):
+  a Degraded Deployment fails the sync operation (gitops-engine
+  sync_context.go), so "Degraded" or "operation Failed" = deploy failed.
+  Success needs Synced + operation Succeeded (incl. the PostSync release
+  check) + both Deployments Healthy + pods ONLY on X.Y.Z (status.summary.images
+  - works since the Group 3 AppProject fix). The HPA's health is not used:
+  right after a rollout it can be Degraded for a moment (no metrics yet).
+- **Rollback deploy stops an older running sync** (`argocd app terminate-op`,
+  RBAC action sync): app-dev's syncPolicy.retry keeps retrying the broken
+  version for ~2 min, and a running operation blocks a new sync. A 20 s
+  grace period ignores Degraded/Failed states left from before the new sync.
+  Tested offline with a mocked argocd CLI (good, broken, rollback with a
+  retrying old operation, auto-sync already running, timeout).
+- **Loop guard on the controller** (no pod for a skipped build): commits by
+  `argocd-image-updater` / `jenkins-gitops-galaxy`, or with `[skip ci]` in
+  the title, do not need a build. Builds started by hand always run. A
+  polling build with an empty change log (first poll of a job without
+  builds) is skipped too. Checked in the source: the git plugin's change log
+  uses the COMMITTER name (default setting) and the title as message;
+  RunWrapper.getChangeSets and the ChangeLogSet getters are on the sandbox
+  whitelist; lightweight(false) makes the Jenkinsfile checkout record the
+  change log (workflow-cps CpsScmFlowDefinition, setChangelog(true)).
+- **The path filter from the first proposal was dropped**: the Group 4 brief
+  lists only bot authors and [skip ci]. A commit that needs no build can say
+  `[skip ci]` (the prune demo does). An empty commit then also shows "code
+  change triggers pipeline" (jenkins-run.sh --commit).
+- **Polling every minute** (`* * * * *`): Gitea cannot reach Jenkins on the
+  home network (no webhook); one `git ls-remote` per minute is a tiny request;
+  1 minute is the shortest cron step. Jenkins keeps the polled head in memory
+  (WorkflowJob.poll), so one new commit starts at most one build.
+- **ArgoCD access in the pipeline**: the argocd CLI from the image
+  `quay.io/argoproj/argocd:v3.6.6` (the image ArgoCD itself runs - no extra
+  download or disk). The image has no jq, so a pinned jq 1.8.2 (static,
+  SHA-256 from the release) is downloaded per build (2 MB). Copying the
+  265 MB argocd binary into every workspace was rejected (disk).
+- **ci RBAC kept exactly as specified.** Consequence: Jenkins cannot refresh
+  the Application image-updater, so a new ignoreTags entry reaches the
+  ImageUpdater object at ArgoCD's next poll (<= 35 s). Adding
+  `p, role:ci, applications, get, image-updater/image-updater, allow` would
+  save up to ~30 s per rollback (not done - would change the agreed RBAC).
+- **Trivy database not cached**: the only volume in cicd is Jenkins' home; a
+  build pod mounting it could read Jenkins' secrets (master key). The
+  download runs in parallel with the build instead.
+- **Two Gitea tokens for Jenkins**: GITEA_TOKEN (read: checkout, polling,
+  reads of main) and JENKINS_GIT_WRITE_TOKEN (only the pipeline's commits).
+  Git logins go through GIT_ASKPASS - never in a URL or on disk.
+- **ci token outside secrets.env**: ArgoCD generates it, so a script stores it
+  straight in its own Secret (valid 180 days, renewed by running the script
+  again). Its own Secret, so create-secrets.sh never overwrites it.
+
+### Problem / Fix
+- **Problem:** a Secret that does not exist yet (the ci token on a fresh
+  cluster) would block the Jenkins pod, but ArgoCD must run before the token
+  can exist. **Fix:** projected volume with `optional: true` for the token;
+  checked in the JCasC source that a missing `${readFile:...}` file only logs
+  a warning and gives an empty value. The pipeline stops in "Prepare" with
+  "run scripts/create-ci-token.sh".
+- **Problem:** `argocd app wait --health` / `argocd app sync` alone cannot
+  tell "already synced to the old commit" from "synced to the new one", and
+  `--operation` does not check the result. **Fix:** ci/argocd.sh watches the
+  facts itself (operation revision == sync revision, Deployment health, image
+  tags of the running pods).
+- **Problem:** the offline check cannot run Jenkins' declarative validator.
+  **Fix:** Groovy syntax offline (validate.sh), Jenkins' own linter
+  (`/pipeline-model-converter/validate`) in jenkins-status.sh live, and a
+  consistency check of names across files.
+- **Problem (while editing):** archive.apache.org was not reachable for Groovy.
+  **Fix:** the Groovy jar from Maven Central (SHA-512 checked).
+
+### Open points
+- Closed here (from earlier groups): the Jenkinsfile no longer deploys with
+  kubectl; Jenkins has a write token; the polling trigger is back; user `ci`
+  has a scoped token; the build pod images are pinned.
+- Jenkins plugins are still not version-pinned (plugins.txt), and the jnlp
+  image comes from the Kubernetes plugin's default. python:3.12-slim stays a
+  moving patch tag (the same as the app images).
+- Kaniko is archived upstream (v1.24.0 is the last release); it still works.
+- Pipeline time to be measured live (expected 5-8 min); the slowest parts are
+  the two Kaniko builds and the Image Updater's 30 s interval.
+- Each DEMO_BROKEN run leaves `ci-build-<N>` tags on Docker Hub (harmless,
+  ignored by the updater and by the version choice).
 
 ---
 
@@ -614,15 +760,33 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext` → no TLS prompt
 
 ### Group 3
-- [ ] WSL: `bash scripts/install-tools.sh` → crane v0.22.1 installed, PATH check `OK`
-- [ ] WSL: `IMAGE_UPDATER_GIT_USERNAME` / `IMAGE_UPDATER_GIT_TOKEN` (Gitea token, repository read+write) in secrets.env, `bash scripts/create-secrets.sh` → argocd/image-updater-git created
-- [ ] WSL: `bash scripts/install-argocd.sh` → account image-updater + RBAC applied (helm upgrade)
+- [x] WSL: `bash scripts/install-tools.sh` → crane v0.22.1 installed, PATH check `OK`
+- [x] WSL: `IMAGE_UPDATER_GIT_USERNAME` / `IMAGE_UPDATER_GIT_TOKEN` (Gitea token, repository read+write) in secrets.env, `bash scripts/create-secrets.sh` → argocd/image-updater-git created
+- [x] WSL: `bash scripts/install-argocd.sh` → account image-updater + RBAC applied (helm upgrade)
 - [x] WSL: after the commit is pushed: Application image-updater deployed
-- [ ] WSL: after the AppProject fix, `status.summary.images` lists the images on every workload Application (not `<none>`)
-- [ ] WSL: Image Updater considers both images (`images_considered=2` in the log) - first run: 0 (see Problem / Fix)
+- [x] WSL: after the AppProject fix, `status.summary.images` lists the images on every workload Application (not `<none>`)
+- [x] WSL: Image Updater considers both images (`images_considered=2` in the log) - first run: 0, fixed by the AppProject change (see Problem / Fix)
 - [x] WSL: `bash scripts/validate.sh` → RESULT: PASS
 - [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (28 cases incl. image-updater)
-- [ ] WSL: `bash scripts/demo/image-updater-status.sh` → RESULT: PASS
-- [ ] WSL: `bash scripts/demo/image-updater-patch.sh` → RESULT: PASS (time: ...)
-- [ ] WSL: `bash scripts/demo/image-updater-ignore.sh` → RESULT: PASS (time: ...)
-- [ ] Gitea: the updater's commit shows author argocd-image-updater, message with [skip ci]
+- [x] WSL: `bash scripts/demo/image-updater-status.sh` → RESULT: PASS
+- [x] WSL: `bash scripts/demo/image-updater-patch.sh` → RESULT: PASS (66 s, 1.0.1 -> 1.0.2, commit by argocd-image-updater)
+- [x] WSL: `bash scripts/demo/image-updater-ignore.sh` → every real check PASS (images_considered=2, images_updated=0, Git/cluster/page unchanged); the start check failed once (app-dev still Progressing ~70 s after the patch demo) - fixed: start checks now wait up to 60 s; one run got an empty page (curl blip) - fixed: page read retries 3x; runs 3 and 4 full PASS (34 s, 47 s)
+- [x] Gitea: the updater's commit shows author argocd-image-updater, message with [skip ci]
+- [x] Gitea: the helmvalues write-back keeps the header comment of values-dev-images.yaml
+- [ ] WSL: re-run `bash scripts/demo/image-updater-ignore.sh` right after the patch demo → start check waits, page read retries, RESULT: PASS
+
+### Group 4
+- [ ] Gitea: new token with repository Read+Write -> `JENKINS_GIT_WRITE_TOKEN` in secrets.env
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline; optional: `bash scripts/install-tools.sh --groovy` first)
+- [ ] WSL: `bash scripts/install-argocd.sh` → user ci + role ci applied (helm upgrade)
+- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (42 cases incl. ci)
+- [ ] WSL: `bash scripts/create-secrets.sh` → jenkins-secrets with JENKINS_GIT_WRITE_TOKEN
+- [ ] WSL: `bash scripts/create-ci-token.sh` (admin login) → Secret cicd/jenkins-argocd-token, token check "ci"
+- [ ] WSL: commit + push (with [skip ci]) → Application jenkins Synced/Healthy, Jenkins restarted with the new job
+- [ ] WSL: `bash scripts/demo/jenkins-status.sh` → RESULT: PASS (linter: "successfully validated")
+- [ ] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (time: ...)
+- [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...)
+- [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
+- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` → RESULT: PASS (time: ...)
+- [ ] Browser: ArgoCD UI app-dev → Info shows "Pipeline build" / "Pipeline result"
+- [ ] Slack: messages for SUCCESS and ROLLED_BACK arrived

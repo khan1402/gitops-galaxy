@@ -2,7 +2,7 @@
 # image-lib.sh - shared helpers for the image demos (Image Updater, pipeline).
 #
 # Not run directly: loaded after lib.sh by
-#   scripts/demo/image-updater-*.sh
+#   scripts/demo/image-updater-*.sh, scripts/demo/jenkins-*.sh
 # Runs on the WSL laptop, with kubectl connected to the cluster, crane
 # (scripts/install-tools.sh) and push access to Docker Hub
 # (DOCKERHUB_USERNAME / DOCKERHUB_TOKEN in security/secrets/secrets.env).

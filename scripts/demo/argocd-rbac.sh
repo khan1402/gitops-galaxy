@@ -18,6 +18,9 @@
 #   image-updater  role:image-updater - get + update on the gitops-galaxy project
 #              (API-key account; no token exists - Image Updater v1.x uses the
 #              Kubernetes API, see argocd/install/values.yaml)
+#   ci         role:ci - the Jenkins pipeline: get + sync on the gitops-galaxy
+#              project, get on bootstrap/root (refresh after a pipeline commit);
+#              token made by scripts/create-ci-token.sh
 #   guest      any user without a rule - policy.default is empty, so: nothing
 # Finishes in a few seconds.
 set -euo pipefail
@@ -83,6 +86,22 @@ can no  image-updater create applications gitops-galaxy/new-app
 can no  image-updater get    applications platform/database
 can no  image-updater update applications image-updater/image-updater
 can no  image-updater update projects     gitops-galaxy
+
+step "ci (Jenkins): get + sync on project gitops-galaxy, get on bootstrap/root - nothing else"
+can yes ci            get    applications gitops-galaxy/app-dev
+can yes ci            sync   applications gitops-galaxy/app-dev
+can yes ci            get    applications bootstrap/root
+can no  ci            sync   applications bootstrap/root
+can no  ci            update applications gitops-galaxy/app-dev
+can no  ci            create applications gitops-galaxy/new-app
+can no  ci            delete applications gitops-galaxy/app-dev
+can no  ci            override applications gitops-galaxy/app-dev
+can no  ci            get    applications platform/database
+can no  ci            get    applications image-updater/image-updater
+can no  ci            get    applications cicd/jenkins
+can no  ci            create exec        gitops-galaxy/app-dev
+can no  ci            update projects     gitops-galaxy
+can no  ci            get    repositories https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
 
 step "admin: everything (built-in role:admin, kept for setup only)"
 can yes admin     sync     applications platform/database

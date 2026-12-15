@@ -26,8 +26,8 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 need kubectl jq git
 
-NS=app-dev
-APP=app-dev
+NS="app-dev"
+APP="app-dev"
 DEPLOY=gitops-galaxy-frontend
 VALUES=charts/gitops-galaxy/values-dev.yaml
 TIMEOUT=50
@@ -52,7 +52,7 @@ verify "$VALUES has no uncommitted changes" git diff --quiet HEAD -- "$VALUES"
 git fetch --quiet origin main
 verify "local main is the same commit as origin/main (push will not be rejected)" \
   test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)"
-state="$(kubectl get application "$APP" -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+state="$(wait_synced_healthy "$APP")"
 verify "$APP is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 if [[ "$DEMO_FAILED" -ne 0 ]]; then finish; fi
 run kubectl get configmaps -n "$NS" -l gitops-galaxy/prune-demo=true
@@ -61,7 +61,8 @@ run kubectl get deployment "$DEPLOY" -n "$NS"
 step "Change in Git: generation \"$old\" -> \"$new\" (commit + push to Gitea)"
 sed -i "/^pruneDemo:/,/^[^ ]/ s/^  generation: \"$old\"/  generation: \"$new\"/" "$VALUES"
 run git --no-pager diff -- "$VALUES"
-git commit --quiet -m "demo: prune-demo generation $old -> $new" -- "$VALUES"
+# [skip ci]: a values change needs no new image - the Jenkins loop guard skips it.
+git commit --quiet -m "demo: prune-demo generation $old -> $new [skip ci]" -- "$VALUES"
 run git push --quiet origin main
 # Ask ArgoCD to look at Git now instead of waiting up to 30 s for the next poll.
 run kubectl annotate application "$APP" -n argocd argocd.argoproj.io/refresh=normal --overwrite

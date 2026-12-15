@@ -12,7 +12,9 @@
 #
 # Who writes what (one writer per line, no merge races):
 #   Image Updater  values-dev-images.yaml (the tags) - the ONLY writer of the tags
-#   Jenkins        ignoreTags below - adds a version it rolled back (Group 4)
+#   Jenkins        ignoreTags below - adds a version that failed its deploy
+#                  (ci/gitops.sh record --ignore); the Image Updater then
+#                  writes the highest version that is NOT ignored = rollback
 #
 # List the ignored (rolled-back) versions:
 #   kubectl get imageupdater app-dev -n argocd \
@@ -51,6 +53,10 @@ spec:
         # Versions that must never be deployed again (rolled back by the
         # pipeline after a failed deploy). Both images share one version, so
         # one list for both. Glob patterns, e.g. "1.0.7".
+        # Written by Jenkins: it turns "ignoreTags: []" into a list and adds
+        # each new version as the first item ('- "X.Y.Z"', 2 spaces deeper).
+        # A changed list is a spec change, so the Image Updater checks app-dev
+        # again at once (no wait for the 30 s interval).
         ignoreTags: []
       images:
         # "~1.0" = >= 1.0.0 and < 1.1.0: PATCH updates only. 1.0.9 is taken,
