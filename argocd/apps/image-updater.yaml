@@ -1,0 +1,52 @@
+# image-updater.yaml - ArgoCD Application "image-updater": the ArgoCD Image Updater.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Two sources (multi-source Application):
+#   1. the official chart argocd-image-updater 1.5.3 (Image Updater v1.5.1),
+#      pinned, with the values in argocd/image-updater/values.yaml
+#   2. this repo: "$values" for that file AND the folder argocd/image-updater/,
+#      but only app-dev.yaml from it - the ImageUpdater object for app-dev
+#
+# Why an ArgoCD Application (and not plain Helm like ArgoCD itself): the
+# Image Updater is an ordinary add-on. If it breaks, ArgoCD still runs and can
+# deploy the fix from Git, and its configuration (the ImageUpdater object, the
+# ignore list) is versioned in Git like everything else.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: image-updater
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "3"     # after app-dev, the Application it updates
+spec:
+  project: image-updater
+  sources:
+    - repoURL: https://argoproj.github.io/argo-helm
+      chart: argocd-image-updater
+      targetRevision: 1.5.3
+      helm:
+        releaseName: argocd-image-updater
+        valueFiles:
+          - $values/argocd/image-updater/values.yaml
+    - repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+      targetRevision: main
+      ref: values
+      path: argocd/image-updater
+      directory:
+        include: app-dev.yaml           # values.yaml is not a Kubernetes object
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      # On the first sync the ImageUpdater kind exists only after the chart's
+      # CRD is applied; skip the dry run for it instead of failing the sync.
+      - SkipDryRunOnMissingResource=true
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

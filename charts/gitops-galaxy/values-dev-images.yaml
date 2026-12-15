@@ -1,0 +1,15 @@
+# values-dev-images.yaml - the image versions of the DEVELOPMENT environment.
+#
+# WRITTEN BY THE ARGOCD IMAGE UPDATER - do not edit by hand.
+# The Image Updater (argocd/image-updater/app-dev.yaml) commits a new tag here
+# when a newer 1.0.x image is on Docker Hub. The ArgoCD Application "app-dev"
+# reads this file after values-dev.yaml, so these lines win.
+# Backend and frontend always run the same version.
+backend:
+  image:
+    repository: zeek14/galaxy-backend
+    tag: "1.0.0"
+frontend:
+  image:
+    repository: zeek14/galaxy-frontend
+    tag: "1.0.0"

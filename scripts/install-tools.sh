@@ -9,6 +9,9 @@
 #   helm         - installs ArgoCD (bootstrap) and runs the Helm demos
 #   argocd       - ArgoCD CLI (same version as the ArgoCD server)
 #   kubeconform  - offline check of rendered manifests against the K8s schemas
+#   crane        - copies/changes container images directly in the registry
+#                  (no Docker needed): the Image Updater demos push test
+#                  versions with it
 #
 # Every download is checked against the SHA-256 checksum the project publishes,
 # so a broken or changed download is never installed.
@@ -22,6 +25,7 @@ KUBECTL_VERSION=v1.37.4       # the cluster runs Kubernetes 1.37
 HELM_VERSION=v4.3.3           # Helm 4 = current stable major version
 ARGOCD_VERSION=v3.6.6         # must match the ArgoCD server (argocd/install/values.yaml)
 KUBECONFORM_VERSION=v0.8.0
+CRANE_VERSION=v0.22.1         # go-containerregistry (latest release, 2026-09-04)
 
 BIN_DIR="$HOME/.local/bin"
 TMP="$(mktemp -d)"
@@ -97,13 +101,27 @@ else
   install -m 0755 "$TMP/kubeconform" "$BIN_DIR/kubeconform"
 fi
 
+# --- crane ------------------------------------------------------------------------------
+if installed crane "${CRANE_VERSION#v}" version; then
+  echo "==> crane $CRANE_VERSION already installed - skipped"
+else
+  echo "==> crane $CRANE_VERSION"
+  base="https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}"
+  file="go-containerregistry_Linux_x86_64.tar.gz"
+  download "$base/$file" "$TMP/$file"
+  download "$base/checksums.txt" "$TMP/crane.sums"
+  verify "$TMP/$file" "$(awk -v f="$file" '$2 == f {print $1}' "$TMP/crane.sums")"
+  tar -xzf "$TMP/$file" -C "$TMP" crane
+  install -m 0755 "$TMP/crane" "$BIN_DIR/crane"
+fi
+
 # --- PATH check -----------------------------------------------------------------------------
 # The shell runs the FIRST matching file on PATH. An older copy in
 # /usr/local/bin would win over ~/.local/bin if it comes earlier.
 echo
 echo "==> Which copy the shell runs:"
 path_ok=true
-for tool in kubectl helm argocd kubeconform; do
+for tool in kubectl helm argocd kubeconform crane; do
   found="$(command -v "$tool" || echo "not on PATH")"
   if [[ "$found" == "$BIN_DIR/$tool" ]]; then
     echo "  OK    $tool -> $found"

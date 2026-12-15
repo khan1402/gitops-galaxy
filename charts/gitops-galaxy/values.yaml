@@ -2,11 +2,13 @@
 #
 # Every value the templates use is listed and explained here. An environment
 # changes only what differs, in its own file, given AFTER this one:
-#   values-dev.yaml   - app-dev (ArgoCD Application "app-dev")
-#   ci/*.yaml         - examples for helm lint/template and the review demos
+#   values-dev.yaml         - app-dev settings (ArgoCD Application "app-dev")
+#   values-dev-images.yaml  - app-dev image tags, written by the ArgoCD Image Updater
+#   ci/*.yaml               - examples for helm lint/template and the review demos
 #
 # Try it offline (WSL laptop):
-#   helm template gitops-galaxy charts/gitops-galaxy -f charts/gitops-galaxy/values-dev.yaml
+#   helm template gitops-galaxy charts/gitops-galaxy \
+#     -f charts/gitops-galaxy/values-dev.yaml -f charts/gitops-galaxy/values-dev-images.yaml
 #
 # Resource names: <release>-gitops-galaxy-<component>, or <release>-<component>
 # when the release name already contains "gitops-galaxy". With the release name
@@ -76,8 +78,8 @@ backend:
   image:
     # -- Image repository on Docker Hub.
     repository: zeek14/galaxy-backend
-    # -- Image tag (X.Y.Z). Empty = the chart's appVersion. ArgoCD Image
-    # Updater changes this value in the environment's values file.
+    # -- Image tag (X.Y.Z). Empty = the chart's appVersion. In app-dev the
+    # ArgoCD Image Updater sets it in values-dev-images.yaml.
     tag: ""
 
   # -- Number of backend pods.

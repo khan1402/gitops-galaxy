@@ -67,6 +67,14 @@ configs:
     # by scripts/create-secrets.sh (bcrypt hash in argocd-secret).
     accounts.developer: login
 
+    # Local user "image-updater": API key only (no UI login), role
+    # image-updater in configs.rbac below - as the task asks.
+    # No token is generated for it ON PURPOSE: Image Updater v1.x never calls
+    # the ArgoCD API. It reads and patches Applications through the
+    # Kubernetes API with the Role from its own chart (argocd/image-updater/
+    # values.yaml). A token nobody uses would only be a credential that can leak.
+    accounts.image-updater: apiKey
+
     # No "exec" terminal into pods from the UI.
     exec.enabled: false
 
@@ -116,7 +124,7 @@ configs:
     # Rules: p, <subject>, <resource>, <action>, <project>/<object>, allow|deny
     #        g, <user>, <role>   (gives a role to a user)
     # Built in and not listed here: user "admin" has role:admin (everything).
-    # More users ("ci" for Jenkins, "image-updater") come in Prompt 2.
+    # User "ci" (Jenkins) comes with the pipeline (Group 4).
     policy.csv: |
       # developer: read-only on the gitops-galaxy project's applications -
       # see them, their resources and pod logs. No sync, no delete, no edit,
@@ -125,6 +133,12 @@ configs:
       p, role:gitops-galaxy-readonly, logs, get, gitops-galaxy/*, allow
       p, role:gitops-galaxy-readonly, projects, get, gitops-galaxy, allow
       g, developer, role:gitops-galaxy-readonly
+      # image-updater: read and update the gitops-galaxy applications (the
+      # rights the Image Updater needs to change an application's images),
+      # nothing else - no sync, no delete, no other project.
+      p, role:image-updater, applications, get, gitops-galaxy/*, allow
+      p, role:image-updater, applications, update, gitops-galaxy/*, allow
+      g, image-updater, role:image-updater
     # Policies match with glob patterns (e.g. gitops-galaxy/*).
     policy.matchMode: glob
 

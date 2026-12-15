@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# image-updater-status.sh - review demo: the ArgoCD Image Updater is installed and working.
+#
+# Runs on the WSL laptop (kubectl connected to the cluster), read-only:
+#   bash scripts/demo/image-updater-status.sh
+#
+# Shows and checks:
+#   - the Image Updater pod is running and ready (deployed by the ArgoCD
+#     Application "image-updater", which is Synced/Healthy)
+#   - its configuration is applied: check interval, Git commit author, the
+#     ImageUpdater object for app-dev (semver ~1.0, Git write-back target)
+#   - its logs show active image checks (one cycle every ~30 s)
+#   - the status of the ImageUpdater object: last check, images managed
+#   - the ignore list (versions rolled back by the pipeline)
+# Finishes in a few seconds.
+set -euo pipefail
+# shellcheck source=lib.sh
+. "$(dirname "$0")/lib.sh"
+# shellcheck source=image-lib.sh
+. "$(dirname "$0")/image-lib.sh"
+need kubectl jq
+
+DEPLOY=argocd-image-updater-controller
+CM=argocd-image-updater-config
+
+step "Pod and ArgoCD Application"
+run kubectl get deployment,pods -n "$IU_NS" -l app.kubernetes.io/name=argocd-image-updater
+verify "Image Updater Deployment is Available" \
+  kubectl wait deployment "$DEPLOY" -n "$IU_NS" --for=condition=Available --timeout=5s
+image="$(kubectl get deployment "$DEPLOY" -n "$IU_NS" -o jsonpath='{.spec.template.spec.containers[0].image}')"
+echo "Image: $image"
+state="$(kubectl get application image-updater -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+verify "ArgoCD Application image-updater is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
+
+step "Configuration (ConfigMap $CM)"
+cfg="$(kubectl get configmap "$CM" -n "$IU_NS" -o json)"
+jq -r '.data | to_entries[] | select(.key | test("^(interval|git\\.user|git\\.email|log\\.level)$")) | "  \(.key): \(.value)"' <<<"$cfg"
+interval="$(jq -r '.data.interval // ""' <<<"$cfg")"
+verify "check interval is 30s ('$interval')" test "$interval" = "30s"
+
+step "ImageUpdater object for app-dev (what is updated, and how)"
+iu="$(kubectl get imageupdater "$IU_NAME" -n "$IU_NS" -o json)"
+jq -r '"  write-back : \(.spec.writeBackConfig.method)",
+       "  target     : \(.spec.writeBackConfig.gitConfig.writeBackTarget) (branch \(.spec.writeBackConfig.gitConfig.branch))",
+       (.spec.applicationRefs[] | "  application: \(.namePattern)  strategy: \(.commonUpdateSettings.updateStrategy)",
+         (.images[] | "  image      : \(.imageName)  -> \(.manifestTargets.helm.tag)"))' <<<"$iu"
+method="$(jq -r '.spec.writeBackConfig.method' <<<"$iu")"
+verify "write-back method is Git ($method)" grep -q '^git' <<<"$method"
+constraints="$(jq -r '[.spec.applicationRefs[0].images[].imageName | sub(".*:"; "")] | unique | join(",")' <<<"$iu")"
+verify "semver constraint is ~1.0 = patch updates only ('$constraints')" test "$constraints" = "~1.0"
+run kubectl get imageupdater "$IU_NAME" -n "$IU_NS"
+matched="$(jq -r '.status.applicationsMatched // 0' <<<"$iu")"
+managed="$(jq -r '.status.imagesManaged // 0' <<<"$iu")"
+matches_app_dev() { [[ "$matched" == 1 && "$managed" == 2 ]]; }
+verify "it matched the Application app-dev ($matched) and manages both images ($managed)" matches_app_dev
+
+step "Logs: active image checks (last 2 minutes)"
+logs="$(kubectl logs deployment/"$DEPLOY" -n "$IU_NS" --since=2m 2>/dev/null || true)"
+grep -E 'Starting image update cycle|Processing results' <<<"$logs" | tail -n 6 || true
+cycles="$(grep -c 'Processing results' <<<"$logs" || true)"
+verify "Image Updater finished $cycles check cycles in 2 min (expected ~4 at 30 s)" test "$cycles" -ge 2
+last="$(jq -r '.status.lastCheckedAt // "never"' <<<"$iu")"
+echo "status.lastCheckedAt: $last   (now: $(date -u +%Y-%m-%dT%H:%M:%SZ))"
+
+step "Versions"
+echo "app-dev runs     : $(deployed_versions)"
+echo "Git (Gitea main) : $(git_image_versions 2>/dev/null || echo 'unknown - git fetch failed')   ($IMAGES_FILE)"
+echo "Ignored versions (rolled back by the pipeline, never deployed again):"
+ignored="$(ignored_versions)"
+if [[ -n "$ignored" ]]; then
+  while IFS= read -r tag; do echo "  $tag"; done <<<"$ignored"
+else
+  echo "  (none)"
+fi
+
+finish

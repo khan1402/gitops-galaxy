@@ -14,6 +14,8 @@
 #                               passwords of the staging/prod database roles
 #                               (random, generated once, never overwritten)
 #   argocd/repo-gitops-galaxy   ArgoCD's read-only login for the Gitea repository
+#   argocd/image-updater-git    the Image Updater's Gitea login (write access) for
+#                               its Git write-back commits
 #   argocd/argocd-secret        password of the ArgoCD user "developer"
 #                               (only a bcrypt hash is stored, added to the
 #                               Secret the argo-cd chart created)
@@ -51,7 +53,8 @@ set -a
 set +a
 
 required=(JENKINS_ADMIN_PASSWORD GITEA_USERNAME GITEA_TOKEN ARGOCD_REPO_USERNAME ARGOCD_REPO_TOKEN
-          ARGOCD_DEVELOPER_PASSWORD DOCKERHUB_USERNAME DOCKERHUB_TOKEN SLACK_WEBHOOK_URL)
+          ARGOCD_DEVELOPER_PASSWORD IMAGE_UPDATER_GIT_USERNAME IMAGE_UPDATER_GIT_TOKEN
+          DOCKERHUB_USERNAME DOCKERHUB_TOKEN SLACK_WEBHOOK_URL)
 for name in "${required[@]}"; do
   [[ -n "${!name:-}" ]] || { echo "ERROR: $name is empty in $ENV_FILE"; exit 1; }
 done
@@ -132,6 +135,19 @@ if has_namespace argocd; then
   | kubectl label --local -f - -o yaml \
       argocd.argoproj.io/secret-type=repository \
       app.kubernetes.io/part-of=gitops-galaxy \
+  | apply
+
+  # Image Updater Git write-back (argocd/image-updater/app-dev.yaml:
+  #   method: git:secret:argocd/image-updater-git).
+  # The Image Updater reads "username" and "password" from this Secret. Its
+  # OWN Gitea token (repository write, nothing else), separate from ArgoCD's
+  # read-only token, so it can be revoked alone.
+  echo "==> argocd/image-updater-git (Image Updater write access to $REPO_URL)"
+  kubectl create secret generic image-updater-git --namespace argocd \
+    --from-file=username=<(printf '%s' "$IMAGE_UPDATER_GIT_USERNAME") \
+    --from-file=password=<(printf '%s' "$IMAGE_UPDATER_GIT_TOKEN") \
+    --dry-run=client -o yaml \
+  | kubectl label --local -f - -o yaml app.kubernetes.io/part-of=gitops-galaxy \
   | apply
 
   # Local ArgoCD user "developer" (declared in argocd/install/values.yaml,

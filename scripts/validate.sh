@@ -19,7 +19,7 @@
 #      validate" and every allowed/denied case of scripts/demo/argocd-rbac.sh
 # Needs network access to download schemas and the pinned charts (read only).
 # Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform);
-# yamllint, shellcheck and python3 with PyYAML (checks are skipped if missing).
+# python3 with PyYAML; yamllint and shellcheck (those two are skipped if missing).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,6 +32,7 @@ ARGOCD_CHART_VERSION=10.20.9      # same as scripts/install-argocd.sh
 CNPG_OPERATOR_VERSION=0.30.0      # same as argocd/apps/cnpg-operator.yaml
 CNPG_CLUSTER_VERSION=0.9.0        # same as argocd/apps/database.yaml
 CNPG_REPO=https://cloudnative-pg.github.io/charts
+IMAGE_UPDATER_CHART_VERSION=1.5.3 # same as argocd/apps/image-updater.yaml
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -72,16 +73,25 @@ fi
 # --- 2. App chart -----------------------------------------------------------------------
 section "2. Helm chart charts/gitops-galaxy"
 CHART=charts/gitops-galaxy
-for values in "" values-dev.yaml ci/image-version-values.yaml ci/resources-values.yaml \
-              ci/env-values.yaml ../../scripts/demo/helm-demo-values.yaml; do
+# Each entry: the values files given after values.yaml ("" = defaults only).
+# app-dev uses values-dev.yaml + values-dev-images.yaml, like the Application.
+for values in "" "values-dev.yaml values-dev-images.yaml" ci/image-version-values.yaml \
+              ci/resources-values.yaml ci/env-values.yaml ../../scripts/demo/helm-demo-values.yaml; do
   args=(); name="defaults"
-  # values.yaml alone needs an Ingress host only if the Ingress is on (it is off by default)
-  if [[ -n "$values" ]]; then args=(-f "$CHART/$values"); name="$values"; fi
+  for f in $values; do args+=(-f "$CHART/$f"); done
+  [[ -n "$values" ]] && name="$values"
   try "helm lint --strict ($name)" helm lint --strict --quiet "$CHART" "${args[@]}"
   helm template gitops-galaxy "$CHART" -n app-dev "${args[@]}" > "$TMP/chart.yaml"
   try "kubeconform chart render ($name)" kconform "$TMP/chart.yaml"
 done
-helm template gitops-galaxy "$CHART" -n app-dev -f "$CHART/values-dev.yaml" --skip-tests > "$TMP/app-dev.yaml"
+helm template gitops-galaxy "$CHART" -n app-dev -f "$CHART/values-dev.yaml" \
+  -f "$CHART/values-dev-images.yaml" --skip-tests > "$TMP/app-dev.yaml"
+# The image tags must come from values-dev-images.yaml (the Image Updater's file) only.
+images_from_one_file() {
+  ! grep -q 'tag:' "$CHART/values-dev.yaml" \
+    && [[ "$(grep -o 'tag: "[^"]*"' "$CHART/values-dev-images.yaml" | sort -u | wc -l)" -eq 1 ]]
+}
+try "app-dev image tags only in values-dev-images.yaml, one version for both images" images_from_one_file
 
 # --- 3. Plain manifests and ArgoCD objects ---------------------------------------------
 section "3. Manifests, AppProjects, Applications"
@@ -105,6 +115,41 @@ helm template galaxy-db cluster --repo "$CNPG_REPO" --version "$CNPG_CLUSTER_VER
 { echo "---"; cat database/test-job.yaml; } >> "$TMP/cnpg-cluster.yaml"
 try "kubeconform cluster $CNPG_CLUSTER_VERSION + test Job (CNPG schemas from the catalog)" \
   kconform -schema-location default -schema-location "$CRD_SCHEMAS" "$TMP/cnpg-cluster.yaml"
+helm template argocd-image-updater argocd-image-updater --repo https://argoproj.github.io/argo-helm \
+  --version "$IMAGE_UPDATER_CHART_VERSION" -n argocd -f argocd/image-updater/values.yaml > "$TMP/image-updater.yaml"
+try "kubeconform argocd-image-updater $IMAGE_UPDATER_CHART_VERSION (CRD skipped)" \
+  kconform -skip CustomResourceDefinition "$TMP/image-updater.yaml"
+# The ImageUpdater object is checked against the schema of the CRD in the
+# pinned chart itself (exactly the version that runs), converted to a JSON
+# schema here. Unknown fields are rejected (strict), so a typo fails.
+mkdir -p "$TMP/schemas"
+python3 -c 'import yaml' 2>/dev/null || { echo "ERROR: python3 with PyYAML is needed"; exit 1; }
+python3 - "$TMP/image-updater.yaml" "$TMP/schemas" <<'PY'
+import json, sys, yaml
+def strict(node):
+    if isinstance(node, dict):
+        if node.get("type") == "object" and "properties" in node:
+            node.setdefault("additionalProperties", False)
+        for v in node.values():
+            strict(v)
+    elif isinstance(node, list):
+        for v in node:
+            strict(v)
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d and d["kind"] == "CustomResourceDefinition":
+        kind = d["spec"]["names"]["kind"].lower()
+        for v in d["spec"]["versions"]:
+            schema = v["schema"]["openAPIV3Schema"]
+            schema["properties"].setdefault("apiVersion", {"type": "string"})
+            schema["properties"].setdefault("kind", {"type": "string"})
+            schema["properties"].setdefault("metadata", {"type": "object"})
+            strict(schema)
+            json.dump(schema, open(f"{sys.argv[2]}/{kind}_{v['name']}.json", "w"))
+PY
+try "kubeconform ImageUpdater app-dev (schema from the chart's CRD, strict)" \
+  kconform -schema-location "$TMP/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+    argocd/image-updater/app-dev.yaml
+{ echo "---"; cat argocd/image-updater/app-dev.yaml; } >> "$TMP/image-updater.yaml"
 
 # --- 5. AppProject fences ---------------------------------------------------------------
 section "5. AppProject fences (kinds and namespaces each Application deploys)"
@@ -153,6 +198,8 @@ if python3 -c 'import yaml' 2>/dev/null; then
   try "cluster-base <- manifests/{namespaces,storage,ingress} (all set a namespace)" \
     fence argocd/projects/cluster-base.yaml - manifests/namespaces/*.yaml manifests/storage/*.yaml manifests/ingress/*.yaml
   try "cicd <- manifests/cicd" fence argocd/projects/cicd.yaml cicd manifests/cicd/*.yaml
+  try "image-updater <- argocd-image-updater chart render + ImageUpdater" \
+    fence argocd/projects/image-updater.yaml argocd "$TMP/image-updater.yaml"
   try "bootstrap <- argocd/apps + argocd/projects" \
     fence argocd/root-app.yaml argocd argocd/apps/*.yaml argocd/projects/*.yaml
 else
@@ -173,7 +220,7 @@ grep '^FAIL' "$TMP/rbac.log" || true
 # --- Live (optional) ---------------------------------------------------------------------
 if [[ "${1:-}" == "--live" ]]; then
   section "Live, read-only (kubectl/argocd connected to the cluster)"
-  for demo in argocd-status.sh argocd-rbac.sh db-status.sh; do
+  for demo in argocd-status.sh argocd-rbac.sh db-status.sh image-updater-status.sh; do
     try "scripts/demo/$demo" bash "scripts/demo/$demo"
   done
 fi

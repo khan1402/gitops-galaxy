@@ -15,6 +15,9 @@
 # Users:
 #   admin      built-in, role:admin - everything (only for setup)
 #   developer  role:gitops-galaxy-readonly - read-only on the gitops-galaxy project
+#   image-updater  role:image-updater - get + update on the gitops-galaxy project
+#              (API-key account; no token exists - Image Updater v1.x uses the
+#              Kubernetes API, see argocd/install/values.yaml)
 #   guest      any user without a rule - policy.default is empty, so: nothing
 # Finishes in a few seconds.
 set -euo pipefail
@@ -49,7 +52,7 @@ can() {
     No)  got=no;  label=DENIED ;;
     *)   got=error; label="ERROR: $out" ;;
   esac
-  desc="$(printf '%-9s %-7s %-12s %-28s -> %s' "$user" "$action" "$resource" "$object" "$label")"
+  desc="$(printf '%-13s %-7s %-12s %-28s -> %s' "$user" "$action" "$resource" "$object" "$label")"
   if [[ "$got" == "$want" ]]; then check 0 "$desc"; else check 1 "$desc (expected $want)"; fi
 }
 
@@ -70,6 +73,16 @@ can no  developer get      applications cicd/jenkins
 can no  developer get      applications bootstrap/root
 can no  developer get      clusters     https://kubernetes.default.svc
 can no  developer get      repositories https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+
+step "image-updater: get + update on project gitops-galaxy, nothing else"
+can yes image-updater get    applications gitops-galaxy/app-dev
+can yes image-updater update applications gitops-galaxy/app-dev
+can no  image-updater sync   applications gitops-galaxy/app-dev
+can no  image-updater delete applications gitops-galaxy/app-dev
+can no  image-updater create applications gitops-galaxy/new-app
+can no  image-updater get    applications platform/database
+can no  image-updater update applications image-updater/image-updater
+can no  image-updater update projects     gitops-galaxy
 
 step "admin: everything (built-in role:admin, kept for setup only)"
 can yes admin     sync     applications platform/database

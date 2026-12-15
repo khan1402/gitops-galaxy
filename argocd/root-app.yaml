@@ -7,12 +7,14 @@
 # Applications found there; each child Application deploys one part:
 #
 #   root (this file, project bootstrap)
-#   ├── AppProjects   default, platform, cluster-base, cicd, gitops-galaxy   wave -1
+#   ├── AppProjects   default, platform, cluster-base, cicd, gitops-galaxy,
+#   │                 image-updater                                          wave -1
 #   ├── cluster-base  namespaces, quotas, storage, Ingresses                 wave 0
 #   ├── cnpg-operator CloudNativePG operator (Helm chart)                    wave 1
 #   ├── database      PostgreSQL cluster (Helm chart) + test Job             wave 2
 #   ├── app-dev       the app, dev environment (charts/gitops-galaxy)        wave 2
-#   └── jenkins       Jenkins (manifests/cicd)                               wave 3
+#   ├── jenkins       Jenkins (manifests/cicd)                               wave 3
+#   └── image-updater ArgoCD Image Updater (Helm chart) + ImageUpdater       wave 3
 #
 # Sync waves: root applies lower waves first and waits until they are Healthy
 # (the health check for Application objects is in argocd/install/values.yaml),

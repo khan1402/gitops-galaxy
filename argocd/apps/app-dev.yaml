@@ -28,6 +28,7 @@ spec:
       releaseName: gitops-galaxy        # object names gitops-galaxy-frontend, -backend, ...
       valueFiles:
         - values-dev.yaml               # on top of the chart's values.yaml
+        - values-dev-images.yaml        # image tags, written by the Image Updater (last = wins)
   destination:
     server: https://kubernetes.default.svc
     namespace: app-dev

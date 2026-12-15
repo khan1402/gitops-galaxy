@@ -1,0 +1,58 @@
+# values.yaml - values for the official argocd-image-updater Helm chart.
+#
+# Chart:     argocd-image-updater 1.5.3 (Image Updater v1.5.1)
+# Repo:      https://argoproj.github.io/argo-helm
+# Namespace: argocd (next to the Applications it updates - recommended by the
+#            Image Updater docs, because ImageUpdater objects must be in the
+#            same namespace as the Applications they point to)
+#
+# Deployed by the ArgoCD Application "image-updater" (argocd/apps/image-updater.yaml),
+# together with the ImageUpdater object in argocd/image-updater/app-dev.yaml,
+# which says WHAT to update (images, semver rule, write-back to Git).
+# Offline check (WSL laptop):
+#   helm template argocd-image-updater argocd-image-updater --repo https://argoproj.github.io/argo-helm \
+#     --version 1.5.3 -n argocd -f argocd/image-updater/values.yaml
+#
+# How the Image Updater works (v1.x):
+#   every 30 s it reads the ImageUpdater objects, lists the tags of the images
+#   on Docker Hub, picks the newest tag allowed by the rule, and - if it differs
+#   from what app-dev runs - commits the new tag to Git (write-back). ArgoCD
+#   then syncs that commit like any other.
+#
+# Access (least privilege, two separate systems):
+#   Kubernetes API - the ONLY way v1.x reaches ArgoCD. It reads/patches the
+#     Application objects directly, with the Role this chart creates in the
+#     argocd namespace (createClusterRoles: false below = no cluster-wide rights).
+#   ArgoCD API     - NOT used by v1.x. The ArgoCD account "image-updater"
+#     (argocd/install/values.yaml) exists with its RBAC role because the task
+#     asks for it, but no API token is generated for it: a token nobody uses
+#     would only be a credential that can leak.
+#   Git            - its own Gitea token with repository write access, in the
+#     Secret argocd/image-updater-git (scripts/create-secrets.sh, never in Git).
+#   Docker Hub     - anonymous: the images are public, and listing tags does
+#     not count against Docker Hub's pull limit.
+
+config:
+  # Check for new image tags every 30 s (default 2 min) - fast demos.
+  interval: 30s
+  log.level: info
+
+  # Commit author: makes every Image Updater commit easy to recognise in
+  # "git log", and lets the Jenkins pipeline skip such commits (no build loop).
+  git.user: argocd-image-updater
+  git.email: argocd-image-updater@gitops-galaxy.local
+  # "[skip ci]" in the message: a second marker for the pipeline's skip rule.
+  git.commit-message-template: |
+    chore(image-updater): {{ .AppName }} images [skip ci]
+
+    {{ range .AppChanges -}}
+    {{ .Image }}: {{ .OldTag }} -> {{ .NewTag }}
+    {{ end -}}
+
+# Namespace-scoped RBAC only: a Role in "argocd" (Applications: get/list/patch,
+# ImageUpdaters, Secrets/ConfigMaps read) instead of ClusterRoles for every namespace.
+createClusterRoles: false
+
+resources:
+  requests: { cpu: 50m, memory: 64Mi }
+  limits: { cpu: 200m, memory: 256Mi }

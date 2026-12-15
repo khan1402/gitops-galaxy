@@ -18,13 +18,13 @@
 #      Application refers to them (the root app manages them afterwards)
 #   5. Root Application (kubectl)     - from here on ArgoCD deploys everything
 #      from Git, wave by wave: cluster-base, cnpg-operator, database + app-dev,
-#      jenkins (last)
+#      jenkins + image-updater (last)
 #   6. Wait until every Application is Synced and Healthy
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-APPS=(cluster-base cnpg-operator database app-dev jenkins)   # in sync-wave order
+APPS=(cluster-base cnpg-operator database app-dev jenkins image-updater)   # in sync-wave order
 TIMEOUT=900                                                    # seconds for step 6
 
 for tool in kubectl helm argocd; do

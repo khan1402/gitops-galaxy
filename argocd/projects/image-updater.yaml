@@ -1,0 +1,42 @@
+# image-updater.yaml - AppProject "image-updater": the ArgoCD Image Updater.
+#
+# Applied by the root Application (argocd/root-app.yaml), sync-wave -1.
+# Used by the Application "image-updater" (argocd/apps/image-updater.yaml),
+# which deploys the argocd-image-updater chart and the ImageUpdater object.
+#
+# Fence:
+#   sources       the official argo-helm repository (chart) + this repo (values, ImageUpdater)
+#   destination   ONLY the argocd namespace (the Image Updater must run next to
+#                 the Applications it updates)
+#   cluster-wide  ONLY its CRD (ImageUpdater type) - no ClusterRoles
+#                 (createClusterRoles: false in argocd/image-updater/values.yaml)
+#   namespaced    only the kinds the chart renders + ImageUpdater
+#                 (checked with helm template of argocd-image-updater 1.5.3)
+# Note: Role/RoleBinding in argocd are allowed because the chart's Role is
+# how the updater reads/patches Applications; the source is limited to the
+# pinned official chart and this repo.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: image-updater
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  description: ArgoCD Image Updater (namespace argocd)
+  sourceRepos:
+    - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+    - https://argoproj.github.io/argo-helm
+  destinations:
+    - { server: https://kubernetes.default.svc, namespace: argocd }
+  clusterResourceWhitelist:
+    - { group: apiextensions.k8s.io, kind: CustomResourceDefinition }
+  namespaceResourceWhitelist:
+    - { group: "", kind: ServiceAccount }
+    - { group: "", kind: ConfigMap }
+    - { group: apps, kind: Deployment }
+    - { group: rbac.authorization.k8s.io, kind: Role }
+    - { group: rbac.authorization.k8s.io, kind: RoleBinding }
+    - { group: argocd-image-updater.argoproj.io, kind: ImageUpdater }

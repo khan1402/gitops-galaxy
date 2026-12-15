@@ -3,19 +3,15 @@
 # Used by the ArgoCD Application "app-dev" (argocd/apps/app-dev.yaml), on top
 # of values.yaml. Only what differs from the defaults is here.
 # Offline check (WSL laptop):
-#   helm template gitops-galaxy charts/gitops-galaxy -n app-dev -f charts/gitops-galaxy/values-dev.yaml
+#   helm template gitops-galaxy charts/gitops-galaxy -n app-dev \
+#     -f charts/gitops-galaxy/values-dev.yaml -f charts/gitops-galaxy/values-dev-images.yaml
 
 environment: dev
 
-backend:
-  image:
-    # Explicit tag (not the chart's appVersion): this is the line the
-    # ArgoCD Image Updater (Prompt 2) rewrites when a new patch version is pushed.
-    tag: "1.0.0"
+# Image versions: NOT here. They are in values-dev-images.yaml, the one file
+# the ArgoCD Image Updater writes (app-dev reads it after this file).
 
 frontend:
-  image:
-    tag: "1.0.0"          # backend and frontend always run the same version
   autoscaling:
     # dev gets little traffic: 2 pods minimum (load balancing visible),
     # at most 3 so dev never takes the room of staging/prod.

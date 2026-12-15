@@ -1,0 +1,70 @@
+# app-dev.yaml - ImageUpdater "app-dev": which images the Image Updater keeps current in app-dev.
+#
+# Deployed by the ArgoCD Application "image-updater" (argocd/apps/image-updater.yaml)
+# into the namespace argocd (it must be next to the Application it points to).
+# Read by the Image Updater every 30 s (argocd/image-updater/values.yaml).
+#
+# In words: for the ArgoCD Application "app-dev", watch the Docker Hub images
+# zeek14/galaxy-backend and zeek14/galaxy-frontend. When a newer PATCH version
+# (1.0.x) exists, write the new tags into
+# charts/gitops-galaxy/values-dev-images.yaml on branch main (one Git commit).
+# ArgoCD then deploys that commit.
+#
+# Who writes what (one writer per line, no merge races):
+#   Image Updater  values-dev-images.yaml (the tags) - the ONLY writer of the tags
+#   Jenkins        ignoreTags below - adds a version it rolled back (Group 4)
+#
+# List the ignored (rolled-back) versions:
+#   kubectl get imageupdater app-dev -n argocd \
+#     -o jsonpath='{.spec.applicationRefs[0].commonUpdateSettings.ignoreTags}'
+# or read the ignoreTags lines below in Git.
+apiVersion: argocd-image-updater.argoproj.io/v1alpha1
+kind: ImageUpdater
+metadata:
+  name: app-dev
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  # Git write-back: the new tags are committed to Git (the source of truth),
+  # not set directly on the Application - so a re-sync or a rebuilt cluster
+  # never loses them.
+  writeBackConfig:
+    # Gitea login: Secret argocd/image-updater-git (username + password = a
+    # token with repository write access), made by scripts/create-secrets.sh.
+    method: git:secret:argocd/image-updater-git
+    gitConfig:
+      repository: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+      branch: main
+      # A Helm values file that holds ONLY the two image tags (absolute path
+      # from the repo root). app-dev reads it after values-dev.yaml.
+      writeBackTarget: helmvalues:/charts/gitops-galaxy/values-dev-images.yaml
+  applicationRefs:
+    - namePattern: app-dev
+      commonUpdateSettings:
+        # semver: take the HIGHEST version that matches the constraint in
+        # imageName below (~1.0 = 1.0.x only).
+        updateStrategy: semver
+        # Only strict X.Y.Z tags; anything else on Docker Hub (e.g. old
+        # commit-ID tags, "latest") is never considered.
+        allowTags: "regexp:^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        # Versions that must never be deployed again (rolled back by the
+        # pipeline after a failed deploy). Both images share one version, so
+        # one list for both. Glob patterns, e.g. "1.0.7".
+        ignoreTags: []
+      images:
+        # "~1.0" = >= 1.0.0 and < 1.1.0: PATCH updates only. 1.0.9 is taken,
+        # 1.1.0 (minor) and 2.0.0 (major) are ignored - those need a person to
+        # change this constraint on purpose.
+        - alias: backend
+          imageName: zeek14/galaxy-backend:~1.0
+          manifestTargets:
+            helm:
+              name: backend.image.repository
+              tag: backend.image.tag
+        - alias: frontend
+          imageName: zeek14/galaxy-frontend:~1.0
+          manifestTargets:
+            helm:
+              name: frontend.image.repository
+              tag: frontend.image.tag

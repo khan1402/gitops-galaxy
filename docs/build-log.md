@@ -445,6 +445,102 @@ Sources: docs/user-guide/helm.md and the hook code in
 
 ---
 
+## Group 3 - ArgoCD Image Updater
+
+### Did
+- **Image Updater** (chart `argocd-image-updater` 1.5.3 = Image Updater
+  v1.5.1, newest in the argo-helm index on 2026-12-15), deployed by the new
+  ArgoCD Application `image-updater` (wave 3, multi-source: chart +
+  argocd/image-updater/values.yaml + the ImageUpdater object) in the new
+  AppProject `image-updater` (only namespace argocd, only its CRD cluster-wide).
+  - argocd/image-updater/values.yaml: check interval 30 s, commit author
+    `argocd-image-updater`, commit message with `[skip ci]`,
+    `createClusterRoles: false` (Role in argocd only), small resources.
+  - argocd/image-updater/app-dev.yaml: ImageUpdater `app-dev` - semver,
+    constraint `~1.0` (1.0.x only), only `X.Y.Z` tags, both images, Git
+    write-back to `charts/gitops-galaxy/values-dev-images.yaml` on main,
+    `ignoreTags: []` for rolled-back versions (Group 4).
+- **Image tags moved** to charts/gitops-galaxy/values-dev-images.yaml (the
+  one file the updater writes). values-dev.yaml has no tags any more, only a
+  pointer; app-dev reads values-dev-images.yaml after values-dev.yaml.
+- **ArgoCD account `image-updater`** (`apiKey`) with role `image-updater`
+  (get + update on `gitops-galaxy/*`). No token is generated (see Decisions).
+- **Git write-back login**: Secret argocd/image-updater-git from
+  create-secrets.sh (`IMAGE_UPDATER_GIT_USERNAME` / `_TOKEN`, a separate
+  Gitea token with repository write).
+- **crane v0.22.1** in install-tools.sh (checksum-verified): pushes test
+  versions without Docker.
+- **Demos**: image-updater-status.sh, image-updater-patch.sh [version],
+  image-updater-ignore.sh [minor] [major], shared helpers in
+  scripts/demo/image-lib.sh. argocd-rbac.sh has the image-updater cases;
+  validate.sh, deploy-all.sh and argocd-status.sh know the new Application.
+
+### Decisions
+- **One writer per file.** The Image Updater is the only writer of the image
+  tags (values-dev-images.yaml). Jenkins (Group 4) never writes tags; it only
+  adds rolled-back versions to `ignoreTags`. A separate file also keeps the
+  comments of values-dev.yaml safe and keeps the PruneLast demo (which edits
+  values-dev.yaml) away from the updater's commits.
+- **No token for the `image-updater` account.** Image Updater v1.x never calls
+  the ArgoCD API: it reads and patches Applications through the Kubernetes
+  API with the Role from its chart (checked in the v1.5.1 docs and chart:
+  no ArgoCD server setting exists any more). The account and its RBAC exist
+  because the task asks for them; a token nobody uses would only be a
+  credential that can leak. Both layers are documented in
+  argocd/install/values.yaml and argocd/image-updater/values.yaml.
+- **Installed as an ArgoCD Application**, not plain Helm: it is an add-on; if
+  it breaks, ArgoCD still runs and deploys the fix from Git, and its
+  configuration (ImageUpdater, ignore list) is versioned.
+- **In the argocd namespace**: ImageUpdater objects must be in the same
+  namespace as the Applications (Image Updater docs, "Option 1"). Only the
+  updater's own objects are managed there.
+- **Test images with crane, not Docker**: `crane mutate` copies the current
+  dev images and sets `APP_VERSION=<new>` (the version the page shows) and the
+  OCI version label. crane replaces an existing env value (checked in its
+  source), so the page really shows the new version.
+- **Next free version instead of a literal 1.0.1**: dev is already above
+  1.0.1 after pipeline/demo runs, and a LOWER version is correctly never
+  deployed. The demos take the next unused version (registry tags + ignore
+  list) and accept a chosen version as an argument, refusing one that would
+  prove nothing (not higher than dev, already used, wrong line).
+- **Proof of "a check happened"**: the ImageUpdater status field
+  `lastCheckedAt` (set after every cycle) and the log line
+  `Processing results: ... images_updated=N` - no guessing with sleeps.
+- **Docker Hub access is anonymous**: the images are public, and listing tags
+  is not a "pull" in Docker Hub's rate limit.
+
+### Problem / Fix
+- **Problem:** the task text ("local user ... image-updater role") is written
+  for Image Updater v0.x, which used the ArgoCD API with a token.
+  **Fix:** checked the pinned v1.5.1 (docs, chart, source): it uses the
+  Kubernetes API only. Account + RBAC created as asked, no token (above).
+- **Problem:** the chart creates ClusterRoles by default (access to
+  Applications in every namespace).
+  **Fix:** `createClusterRoles: false` - a Role in argocd only; the project
+  `image-updater` then needs no ClusterRole at all.
+- **Problem:** the updater's check timer cannot be started from outside. A
+  change of an annotation does not trigger a check (the controller only
+  reacts to spec changes, `GenerationChangedPredicate`), and a Docker Hub
+  webhook cannot reach the home network.
+  **Fix:** the patch demo prints this and is allowed to take ~45-75 s. A spec
+  change (e.g. a new `ignoreTags` entry) DOES trigger an immediate check - the
+  Group 4 rollback uses that.
+- **Problem:** kubeconform has no schema for the ImageUpdater kind of the
+  pinned version.
+  **Fix:** validate.sh converts the CRD of the pinned chart into a strict JSON
+  schema (unknown fields rejected; a typo test failed as expected).
+- **Problem:** after a demo the Image Updater has committed to Gitea, so the
+  local main is behind.
+  **Fix:** the patch demo prints "run git pull before your next commit".
+
+### Open points for Group 4
+- The pipeline adds a rolled-back version to `ignoreTags` in
+  argocd/image-updater/app-dev.yaml; the next free patch already skips it.
+- Unknown until live: whether the helmvalues write-back keeps the header
+  comment of values-dev-images.yaml (the file is small on purpose).
+
+---
+
 ## Live-test checklist
 
 Run in order. Mark each line when it has passed on the live cluster.
@@ -482,3 +578,15 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [ ] Browser: http://argocd.192.168.0.122.nip.io/ as developer shows only app-dev, Sync button refused
 - [x] WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS (from Group 1)
 - [x] WSL: `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext` → no TLS prompt
+
+### Group 3
+- [ ] WSL: `bash scripts/install-tools.sh` → crane v0.22.1 installed, PATH check `OK`
+- [ ] WSL: `IMAGE_UPDATER_GIT_USERNAME` / `IMAGE_UPDATER_GIT_TOKEN` (Gitea token, repository read+write) in secrets.env, `bash scripts/create-secrets.sh` → argocd/image-updater-git created
+- [ ] WSL: `bash scripts/install-argocd.sh` → account image-updater + RBAC applied (helm upgrade)
+- [ ] WSL: after the commit is pushed: Application image-updater Synced/Healthy, app-dev still Synced/Healthy on 1.0.0
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS
+- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (incl. image-updater cases)
+- [ ] WSL: `bash scripts/demo/image-updater-status.sh` → RESULT: PASS
+- [ ] WSL: `bash scripts/demo/image-updater-patch.sh` → RESULT: PASS (time: ...)
+- [ ] WSL: `bash scripts/demo/image-updater-ignore.sh` → RESULT: PASS (time: ...)
+- [ ] Gitea: the updater's commit shows author argocd-image-updater, message with [skip ci]
