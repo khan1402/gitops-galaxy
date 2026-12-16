@@ -479,7 +479,10 @@ Sources: docs/user-guide/helm.md and the hook code in
 ### Decisions
 - **One writer per file.** The Image Updater is the only writer of the image
   tags (values-dev-images.yaml). Jenkins (Group 4) never writes tags; it only
-  adds rolled-back versions to `ignoreTags`. A separate file also keeps the
+  adds rolled-back versions to `ignoreTags`. **Changed in Group 4** after the
+  live test: forward updates by the Image Updater, rollbacks by Jenkins, only
+  to the version the Image Updater itself would choose (a crashing version is
+  never rolled back by the Image Updater v1.5.1). A separate file also keeps the
   comments of values-dev.yaml safe and keeps the PruneLast demo (which edits
   values-dev.yaml) away from the updater's commits.
 - **No token for the `image-updater` account.** Image Updater v1.x never calls
@@ -605,22 +608,30 @@ Sources: docs/user-guide/helm.md and the hook code in
   download (in parallel) -> Trivy scan -> publish (crane) -> wait for the
   Image Updater's Git commit -> ArgoCD sync + watch -> health check through
   the Ingress -> record the result in the Application app-dev (Git).
-  Failure after publish -> **rollback**: the version goes into `ignoreTags`
-  (Git commit), the Image Updater writes the previous version back, ArgoCD
-  deploys it, health check again; the build ends FAILED with
-  "ROLLBACK SUCCEEDED". Slack: SUCCESS / BLOCKED / ROLLED_BACK / ROLLBACK_FAILED.
+  Failure after publish -> **rollback**, two Git commits by Jenkins: 1/2 puts
+  the version into `ignoreTags`; after the live ImageUpdater has it, 2/2 sets
+  both image tags to the version the Image Updater itself would choose
+  (`ci/rollback-target.sh`); ArgoCD deploys it, health check again; the build ends FAILED with "ROLLBACK SUCCEEDED".
+  (First design: only ignoreTags, the Image Updater writes the tags back -
+  does not work for a crashing image, see Problem / Fix.)
+  Slack: SUCCESS / BLOCKED / ROLLED_BACK / ROLLBACK_FAILED.
 - **ci/ scripts** (each with a header, run in a named build-pod container):
   `gitops.sh` (all Git reads/writes: version line, ignoreTags, tags on main,
-  wait for the updater, commit ignoreTags + spec.info with push retries),
-  `next-version.sh`, `argocd.sh` (whoami, refresh, deploy, wait-info).
+  wait for the updater, commit ignoreTags + spec.info with push retries,
+  `rollback` = the tags commit of a rollback), `rollback-target.sh` (the
+  version the Image Updater would choose; rules read from the ImageUpdater
+  file, numeric version sort), `next-version.sh`, `argocd.sh` (whoami,
+  refresh, deploy, wait-info).
   `scripts/smoke-test.sh` got an optional Host header (SMOKE_HOST).
   `ci/load-test.js` removed (no load-test stage, decision 4 of the design).
 - **Build pod** (ci/build-agent-pod.yaml): every image pinned (alpine 3.25.0,
   kaniko v1.24.0-debug, trivy 0.77.0, crane/debug v0.22.1, argocd v3.6.6);
   k6 removed; new containers `crane` and `argocd`; quota comment updated.
 - **ArgoCD user `ci`** (apiKey) + role `ci`: get + sync on `gitops-galaxy/*`,
-  get on `bootstrap/root`. 14 allowed/denied cases added to argocd-rbac.sh
-  (now 42 cases). Token: `scripts/create-ci-token.sh` (admin login) ->
+  get on `bootstrap/root`, get on the AppProjects `gitops-galaxy` and
+  `bootstrap` (added after the live test, see Problem / Fix), get on
+  `image-updater/image-updater` + its project (rollback: read the live
+  ImageUpdater). 27 allowed/denied cases for ci in argocd-rbac.sh (now 55 cases). Token: `scripts/create-ci-token.sh` (admin login) ->
   Secret cicd/jenkins-argocd-token -> Jenkins credential `argocd-ci-token`.
 - **Jenkins (JCasC)**: credentials `gitea-write` (new JENKINS_GIT_WRITE_TOKEN)
   and `argocd-ci-token`; job with parameter DEMO_BROKEN, **pollSCM every
@@ -637,9 +648,47 @@ Sources: docs/user-guide/helm.md and the hook code in
   pass kubeconform -strict and yamllint).
 
 ### Decisions
-- **One writer per file (kept from the design).** The Image Updater is the
-  only writer of the tags. Jenkins writes ignoreTags (argocd/image-updater/
-  app-dev.yaml) and spec.info (argocd/apps/app-dev.yaml) only.
+- **Who writes the tags (changed after the live test):** forward updates =
+  the Image Updater; rollbacks = Jenkins, and ONLY to the version the Image
+  Updater itself would choose. Jenkins also writes ignoreTags
+  (argocd/image-updater/app-dev.yaml) and spec.info (argocd/apps/app-dev.yaml).
+  The first design ("one writer per file": the Image Updater writes every
+  tag) cannot roll back a crashing version - see Problem / Fix.
+  - **Why Jenkins and the Image Updater never fight:** `ci/rollback-target.sh`
+    uses the Image Updater's own rule (semver strategy: highest tag inside the
+    constraint, allowed by allowTags, not in ignoreTags - all read from
+    argocd/image-updater/app-dev.yaml, nothing hard-coded). After the rollback
+    the Image Updater finds its best version already live -> no update, no commit.
+  - **Evidence (live, before the code change):** the same rollback made by
+    hand - commit 1e8b8cf set both tags 1.0.4 -> 1.0.2, ignoreTags kept
+    [1.0.4, 1.0.3]. After 60 s app-dev Synced/Healthy, status.summary.images
+    only `galaxy-backend:1.0.2` + `galaxy-frontend:1.0.2`; Image Updater
+    3 cycles `images_considered=2 images_updated=0 errors=0`; `git pull`: no
+    new bot commit.
+  - **Two commits, in this order** (first design: one commit - see the race
+    in Problem / Fix): 1/2 ignoreTags, wait until the LIVE ImageUpdater
+    ignores the version and the Image Updater has run with it, 2/2 the tags.
+    `gitops.sh rollback` refuses to write the tags while the version is not
+    ignored on main. The target is worked out again on every push retry,
+    from the freshly fetched main.
+  - **The wait reads the live object** (`argocd app get-resource
+    image-updater --kind ImageUpdater` = RBAC `get`, read straight from the
+    cluster), not the Application's sync revision: it is the exact fact
+    needed and needs no Git history in the argocd container. Then it waits
+    for `status.lastCheckedAt` later than that moment. Checked in the v1.5.1
+    source: runs of one ImageUpdater never overlap and each reads the object
+    once at its start, so after that no run with the old list is left.
+    `status.observedGeneration` is NOT usable: it is set from a fresh read at
+    the END of a run, so a run that started with the old list also reports
+    the new generation.
+  - **Timeout (90 s)**: the tags are written anyway; 60 s later Git is read
+    again, and if the Image Updater changed the tags, they are written once
+    more (logged as WARNING).
+  - **The version must exist for BOTH images** (one tag list per image from
+    `crane ls`): backend and frontend always run the same version.
+  - **Versions are compared numerically** per field (1.0.10 > 1.0.9). The
+    practice runs will soon pass 1.0.9.
+  - The rollback no longer waits for the Image Updater (up to 150 s before).
 - **Images reach Docker Hub only after tests + scan.** Kaniko builds into a
   tar file (`--no-push`), Trivy scans the tar, crane pushes. Reason: any new
   1.0.x tag on Docker Hub is deployed by the Image Updater - a tag pushed
@@ -682,11 +731,11 @@ Sources: docs/user-guide/helm.md and the hook code in
   download or disk). The image has no jq, so a pinned jq 1.8.2 (static,
   SHA-256 from the release) is downloaded per build (2 MB). Copying the
   265 MB argocd binary into every workspace was rejected (disk).
-- **ci RBAC kept exactly as specified.** Consequence: Jenkins cannot refresh
-  the Application image-updater, so a new ignoreTags entry reaches the
-  ImageUpdater object at ArgoCD's next poll (<= 35 s). Adding
-  `p, role:ci, applications, get, image-updater/image-updater, allow` would
-  save up to ~30 s per rollback (not done - would change the agreed RBAC).
+- **ci RBAC = the agreed rights + read-only additions from the live test:**
+  get on the AppProjects gitops-galaxy, bootstrap, image-updater (every
+  `argocd app get` reads the project) and get on image-updater/image-updater
+  (refresh + read the live ImageUpdater during a rollback). No sync, update
+  or delete on anything outside gitops-galaxy/*.
 - **Trivy database not cached**: the only volume in cicd is Jenkins' home; a
   build pod mounting it could read Jenkins' secrets (master key). The
   download runs in parallel with the build instead.
@@ -715,6 +764,48 @@ Sources: docs/user-guide/helm.md and the hook code in
   consistency check of names across files.
 - **Problem (while editing):** archive.apache.org was not reachable for Groovy.
   **Fix:** the Groovy jar from Maven Central (SHA-512 checked).
+- **Problem (live, build #4 and #7):** stage Deploy and the rollback failed
+  with `PermissionDenied: projects, get, gitops-galaxy, sub: ci` (exit 20).
+  **Cause:** the argocd CLI (v3.6.6, `app get`, every `-o` format) also calls
+  ProjectService.Get for the Application's project (to read its sync windows).
+  The offline check only covered the server side of Application Get/Sync.
+  **Fix:** `p, role:ci, projects, get, gitops-galaxy` and `... bootstrap`
+  (read only). All calls the pipeline makes were then traced in the v3.6.6
+  source, so no other right is missing:
+  `account get-user-info` = none; `app get [--refresh] [-o json|tree]` =
+  applications get + projects get (tree adds ResourceTree = applications get,
+  and the public settings call); `app sync --async` = applications get +
+  sync (projects/override only with --local, --revision or --diff-changes -
+  not used); `app terminate-op` = applications sync.
+- **Problem (live, build #7, DEMO_BROKEN 1.0.4):** Jenkins committed
+  ignoreTags [1.0.4, 1.0.3] (15a61e7), the live ImageUpdater had it - but for
+  11+ hours every cycle said `images_updated=0`: Git stayed on 1.0.4,
+  app-dev Synced/Degraded, the page still served 1.0.2 (old pods).
+  **Cause (checked in the v1.5.1 source):** `UpdateApplication` takes the
+  CURRENT tag from the live images (`app.Status.Summary.Images`) with
+  `ContainsImage(img, checkVersion=false)` = the FIRST entry with the same
+  image name. ArgoCD builds that list from all pods (old and new ReplicaSet)
+  and sorts it as text (`sort.Strings` in ApplicationTree.GetSummary):
+  `galaxy-backend:1.0.2` comes before `galaxy-backend:1.0.4`. So the current
+  tag is 1.0.2 = the best allowed version -> "no update needed" -> Git is
+  never set back. The earlier 1.0.3 rollback worked only because 1.0.3 was a
+  HEALTHY image, so only 1.0.3 was live. `forceUpdate` does not help: it only
+  adds an image that is NOT live at all. No v1.5.1 setting compares with Git.
+  **Fix:** Jenkins writes the rollback tags itself (decision above).
+  **Recovery:** the commit 1e8b8cf by hand (both tags -> 1.0.2, [skip ci]).
+- **Problem (review, before the live run): race in the one-commit rollback.**
+  The Image Updater reads ignoreTags from the LIVE ImageUpdater, which ArgoCD's
+  Application "image-updater" applies up to ~35 s after the commit. In that
+  window the broken version X is still allowed: live tags 1.0.5 (old pods) +
+  1.0.6 (crashing), current = first as text = 1.0.5, best allowed = 1.0.6 ->
+  update -> it writes 1.0.6 over the rollback tags. Checked in the v1.5.1
+  source: the write-back fetches main first and commits whenever the file
+  differs (pkg/argocd/git.go, commitChangesGit/writeOverrides). The manual
+  recovery did not hit this only because 1.0.4 had been ignored for hours.
+  **Fix:** two commits + wait (decision above); ci may read
+  image-updater/image-updater. Between 1/2 and 2/2 Git still has X as tags,
+  so in the window the Image Updater has nothing to change (same file ->
+  "skipping commit").
 
 ### Open points
 - Closed here (from earlier groups): the Jenkinsfile no longer deploys with
@@ -728,6 +819,26 @@ Sources: docs/user-guide/helm.md and the hook code in
   the two Kaniko builds and the Image Updater's 30 s interval.
 - Each DEMO_BROKEN run leaves `ci-build-<N>` tags on Docker Hub (harmless,
   ignored by the updater and by the version choice).
+- **Known limitation - Image Updater v1.5.1 text sort:** with two versions
+  live at once (during a rollout), the "current" tag is the first one in
+  ArgoCD's text-sorted image list, and as text "1.0.10" < "1.0.9". Example:
+  1.0.10 crashes and the old 1.0.9 pods keep running; Jenkins writes 1.0.9;
+  until the 1.0.10 pods are gone, the Image Updater reads 1.0.10 as current,
+  computes 1.0.9 as best and writes 1.0.9 - which Git already has. Checked in
+  the v1.5.1 source (pkg/argocd/git.go, writeOverrides): when the file would
+  not change, it logs "target parameter file and marshaled data are the same,
+  skipping commit" - so NO extra commit and never a version change. (The log
+  still counts images_updated for that run.) One visible effect: in this edge
+  case the Image Updater can write the target right after rollback commit 1/2,
+  before Jenkins' 2/2; 2/2 then changes no tags. jenkins-rollback.sh accepts
+  exactly this case and says so. Only Jenkins' own choice must sort
+  numerically - it does.
+- **Forward deploy of a crashing X (before the rollback) - checked, no harm:**
+  the Image Updater already wrote X. Live are the old O + X; current = first as
+  text. Normal (O < X as text): current O, best X -> "update" to X -> the file
+  already has X -> no commit (images_updated is still counted in its log).
+  Edge (1.0.9/1.0.10): current X = best -> nothing. Best can only be X, so it
+  can never write anything else; it never writes ignoreTags.
 
 ---
 
@@ -786,17 +897,20 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [ ] WSL: re-run `bash scripts/demo/image-updater-ignore.sh` right after the patch demo → start check waits, page read retries, RESULT: PASS
 
 ### Group 4
-- [ ] Gitea: new token with repository Read+Write -> `JENKINS_GIT_WRITE_TOKEN` in secrets.env
+- [x] Gitea: new token with repository Read+Write -> `JENKINS_GIT_WRITE_TOKEN` in secrets.env (Jenkins pushed 15a61e7)
 - [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline; optional: `bash scripts/install-tools.sh --groovy` first)
-- [ ] WSL: `bash scripts/install-argocd.sh` → user ci + role ci applied (helm upgrade)
-- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (42 cases incl. ci)
-- [ ] WSL: `bash scripts/create-secrets.sh` → jenkins-secrets with JENKINS_GIT_WRITE_TOKEN
-- [ ] WSL: `bash scripts/create-ci-token.sh` (admin login) → Secret cicd/jenkins-argocd-token, token check "ci"
-- [ ] WSL: commit + push (with [skip ci]) → Application jenkins Synced/Healthy, Jenkins restarted with the new job
+- [x] WSL: `bash scripts/install-argocd.sh` → user ci + role ci applied (helm upgrade)
+- [x] WSL: `bash scripts/create-secrets.sh` → jenkins-secrets with JENKINS_GIT_WRITE_TOKEN
+- [x] WSL: `bash scripts/create-ci-token.sh` (admin login) → Secret cicd/jenkins-argocd-token (ArgoCD saw `sub: ci` in build #4)
+- [x] WSL: commit + push (with [skip ci]) → Jenkins restarted with the new job (build #1 NOT_BUILT: first poll)
+- [x] Live bugs found: ci needs `projects, get` (build #4); a crashing version is never rolled back by the Image Updater (build #7) - both fixed, see Problem / Fix
+- [x] Recovery by hand: commit 1e8b8cf (tags 1.0.4 -> 1.0.2) → app-dev Synced/Healthy on 1.0.2, Image Updater `images_updated=0`, no bot commit (option (b) "no fight" confirmed)
+- [ ] WSL: `bash scripts/install-argocd.sh` AGAIN → role ci gets `projects, get` + get on image-updater/image-updater (helm upgrade; the ci token stays valid)
+- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (55 cases incl. ci)
 - [ ] WSL: `bash scripts/demo/jenkins-status.sh` → RESULT: PASS (linter: "successfully validated")
 - [ ] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (time: ...)
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...)
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
-- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` → RESULT: PASS (time: ...)
+- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` → RESULT: PASS (time: ...): commits 1/2 (ignoreTags) and 2/2 (tags) by jenkins-gitops-galaxy, no Image Updater tag commit after 1/2; build log shows "live ImageUpdater ... ignores X" and "Image Updater ran with the new ignoreTags"
 - [ ] Browser: ArgoCD UI app-dev → Info shows "Pipeline build" / "Pipeline result"
 - [ ] Slack: messages for SUCCESS and ROLLED_BACK arrived

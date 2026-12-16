@@ -269,6 +269,53 @@ next_version_cases() {
 }
 try "ci/next-version.sh: skips Docker Hub tags + ignoreTags, ignores non-X.Y.Z tags" next_version_cases
 
+# ci/rollback-target.sh: the rules come from a copy of the real ImageUpdater
+# file, changed per case (ignoreTags / constraint / allowTags).
+rollback_target_cases() {
+  local iu="$TMP/rt-iu.yaml" b="$TMP/rt-backend.txt" f="$TMP/rt-frontend.txt" got
+  # rt_iu <ignoreTags as JSON> [constraint] [allowTags]
+  rt_iu() {
+    python3 - "$iu" "$@" <<'PY'
+import json, sys, yaml
+out, ignore = sys.argv[1], json.loads(sys.argv[2])
+d = yaml.safe_load(open("argocd/image-updater/app-dev.yaml"))
+ref = d["spec"]["applicationRefs"][0]
+ref["commonUpdateSettings"]["ignoreTags"] = ignore
+if len(sys.argv) > 3:
+    for img in ref["images"]:
+        img["imageName"] = img["imageName"].rsplit(":", 1)[0] + ":" + sys.argv[3]
+if len(sys.argv) > 4:
+    ref["commonUpdateSettings"]["allowTags"] = sys.argv[4]
+yaml.safe_dump(d, open(out, "w"))
+PY
+  }
+  # expect <want> <case>: run with the current files, compare.
+  expect() {
+    got="$(bash ci/rollback-target.sh "$iu" "$b" "$f" 2>/dev/null || true)"
+    [[ "$got" == "$1" ]] || { echo "    $2: expected '$1', got '$got'"; return 1; }
+  }
+  printf '%s\n' 1.0.8 1.0.9 1.0.10 > "$b"; cp "$b" "$f"
+  rt_iu '[]';                 expect 1.0.10 "numeric sort (1.0.10 > 1.0.9)" || return 1
+  rt_iu '["1.0.10"]';         expect 1.0.9  "ignored version skipped" || return 1
+  printf '%s\n' 1.0.1 1.0.9 1.0.10 1.0.11 > "$b"; cp "$b" "$f"
+  rt_iu '["1.0.1*"]';         expect 1.0.9  "ignoreTags glob pattern" || return 1
+  printf '%s\n' 1.0.2 1.1.0 2.0.0 latest ci-build-7 1.0.3-rc1 v1.0.5 1.0 > "$b"; cp "$b" "$f"
+  rt_iu '[]';                 expect 1.0.2  "outside ~1.0 and non-X.Y.Z tags skipped" || return 1
+  printf '%s\n' 1.0.3 1.0.4 > "$b"; printf '%s\n' 1.0.3 > "$f"
+  rt_iu '[]';                 expect 1.0.3  "version must exist for BOTH images" || return 1
+  printf '%s\n' 1.0.5 2.3.0 2.3.4 2.4.0 > "$b"; cp "$b" "$f"
+  rt_iu '[]' '~2.3';          expect 2.3.4  "constraint read from the file (~2.3)" || return 1
+  printf '%s\n' 1.0.4 1.0.7 > "$b"; cp "$b" "$f"
+  rt_iu '[]' '~1.0' 'regexp:^1\.0\.[0-5]$'; expect 1.0.4 "allowTags read from the file" || return 1
+  rt_iu '["1.0.4", "1.0.7"]'
+  if bash ci/rollback-target.sh "$iu" "$b" "$f" >/dev/null 2>"$TMP/rt-err.txt"; then
+    echo "    no candidate: should fail"; return 1
+  fi
+  grep -q "no version to roll back to" "$TMP/rt-err.txt" || { echo "    no candidate: unclear error: $(cat "$TMP/rt-err.txt")"; return 1; }
+}
+try "ci/rollback-target.sh: numeric sort, ignoreTags (globs), ~constraint + allowTags from the file, both images, no candidate = error" \
+  rollback_target_cases
+
 # ci/gitops.sh against a local copy of the three files it reads/writes (from
 # this working tree), served as a bare repository - no network, no Gitea.
 # Runs in a subshell ( ... ): its exported test variables stay inside.
@@ -278,6 +325,15 @@ gitops_cases() (
   for f in argocd/apps/app-dev.yaml argocd/image-updater/app-dev.yaml charts/gitops-galaxy/values-dev-images.yaml; do
     mkdir -p "$work/$(dirname "$f")"; cp "$f" "$work/$f"
   done
+  # Start from an empty ignoreTags list (the live one may already list versions).
+  python3 - "$work/argocd/image-updater/app-dev.yaml" <<'PY'
+import re, sys
+p = sys.argv[1]
+s = open(p).read()
+s, n = re.subn(r"(\n([ ]*)ignoreTags:)[ ]*(?:\[\])?\n(?:\2  - .*\n)*", r"\1 []\n", s)
+assert n == 1, "ignoreTags not found"
+open(p, "w").write(s)
+PY
   git -C "$work" init --quiet -b main
   git -C "$work" -c user.name=test -c user.email=test@test add .
   git -C "$work" -c user.name=test -c user.email=test@test commit --quiet -m "start"
@@ -301,6 +357,41 @@ gitops_cases() (
     || { echo "    commit author/title: $(git -C "$bare" log -1 --format='%an|%s' main)"; return 1; }
   [[ "$(bash ci/gitops.sh wait-images "${tags%% *}" 5 2>/dev/null | cut -d' ' -f1)" == "${tags%% *}" ]] || { echo "    wait-images"; return 1; }
   ! bash ci/gitops.sh wait-images "!${tags%% *}" 0 >/dev/null 2>&1 || { echo "    wait-images ! should time out"; return 1; }
+  # Rollback of 1.0.5 = TWO commits. Tags first is refused (wrong order).
+  printf '%s\n' 1.0.0 1.0.3 1.0.4 1.0.5 latest > "$TMP/rb-backend.txt"
+  printf '%s\n' 1.0.0 1.0.3 1.0.4 1.0.5 > "$TMP/rb-frontend.txt"
+  rb_tags() {
+    bash ci/gitops.sh rollback --failed 1.0.5 --build "#3 version 1.0.5" --result "FAILED: 1.0.5 - rolling back" \
+      --message "${1:-ci(jenkins): roll back app-dev 2/2 - image tags back (1.0.5 failed)}" \
+      "$TMP/rb-backend.txt" "$TMP/rb-frontend.txt"
+  }
+  if rb_tags >/dev/null 2>"$TMP/rb-err.txt"; then echo "    rollback before the ignore commit must fail"; return 1; fi
+  grep -q "not in ignoreTags on main" "$TMP/rb-err.txt" || { echo "    rollback order error unclear"; return 1; }
+  # 1/2: ignoreTags only.
+  out="$(bash ci/gitops.sh record --ignore 1.0.5 --build "#3 version 1.0.5" --result "FAILED: 1.0.5 - rolling back" \
+    --message "ci(jenkins): roll back app-dev 1/2 - ignore 1.0.5 (deploy failed)" 2>/dev/null)" || { echo "    rollback 1/2"; return 1; }
+  [[ "$out" == "$(git -C "$bare" rev-parse main)" ]] || { echo "    rollback 1/2: printed commit"; return 1; }
+  [[ "$(git -C "$bare" show --name-only --format= main | sort | xargs)" == \
+     "argocd/apps/app-dev.yaml argocd/image-updater/app-dev.yaml" ]] || { echo "    rollback 1/2: must not touch the tags"; return 1; }
+  [[ "$(bash ci/gitops.sh images)" == "$tags" ]] || { echo "    rollback 1/2: tags changed"; return 1; }
+  # 2/2: the tags = 1.0.4 (highest allowed, not ignored, in BOTH images).
+  out="$(rb_tags 2>/dev/null)" || { echo "    rollback 2/2"; return 1; }
+  [[ "${out%% *}" == "1.0.4" ]] || { echo "    rollback target: '$out'"; return 1; }
+  [[ "${out#* }" == "$(git -C "$bare" rev-parse --short=7 main)" ]] || { echo "    rollback 2/2: printed commit"; return 1; }
+  [[ "$(bash ci/gitops.sh images)" == "1.0.4 1.0.4" ]] || { echo "    rollback 2/2: image tags"; return 1; }
+  [[ "$(bash ci/gitops.sh ignored | xargs)" == "1.0.5 9.9.2 9.9.1" ]] || { echo "    rollback: ignoreTags"; return 1; }
+  # 2/2 changes only the tags (spec.info already says "rolling back" since 1/2).
+  [[ "$(git -C "$bare" show --name-only --format= main | xargs)" == \
+     "charts/gitops-galaxy/values-dev-images.yaml" ]] || { echo "    rollback 2/2: files"; return 1; }
+  [[ "$(git -C "$bare" log -2 --format='%an|%s' main | xargs -d '\n')" == \
+     "jenkins-gitops-galaxy|ci(jenkins): roll back app-dev 2/2 - image tags back (1.0.5 failed) [skip ci] jenkins-gitops-galaxy|ci(jenkins): roll back app-dev 1/2 - ignore 1.0.5 (deploy failed) [skip ci]" ]] \
+    || { echo "    rollback commits author/title: $(git -C "$bare" log -2 --format='%an|%s' main)"; return 1; }
+  git -C "$bare" show main:charts/gitops-galaxy/values-dev-images.yaml > "$TMP/images-edited.yaml"
+  [[ "$(head -1 "$TMP/images-edited.yaml")" == "# values-dev-images.yaml"* ]] || { echo "    rollback: header comment lost"; return 1; }
+  # The same again (the 60 s re-check found nothing to do): no commit, same answer.
+  out="$(rb_tags again 2>"$TMP/rb-err.txt")" || { echo "    rollback again"; return 1; }
+  grep -q "nothing changed" "$TMP/rb-err.txt" || { echo "    rollback again should change nothing"; return 1; }
+  [[ "${out%% *}" == "1.0.4" ]] || { echo "    rollback again: '$out'"; return 1; }
   # The edited files must still be valid objects (strict schemas).
   git -C "$bare" show main:argocd/image-updater/app-dev.yaml > "$TMP/iu-edited.yaml"
   git -C "$bare" show main:argocd/apps/app-dev.yaml > "$TMP/app-edited.yaml"
@@ -309,10 +400,11 @@ gitops_cases() (
   kconform -schema-location default -schema-location "$CRD_SCHEMAS" "$TMP/app-edited.yaml" >/dev/null \
     || { echo "    edited Application fails kubeconform"; return 1; }
   if command -v yamllint >/dev/null; then
-    yamllint -s -c .yamllint.yaml "$TMP/iu-edited.yaml" "$TMP/app-edited.yaml" || { echo "    edited files fail yamllint"; return 1; }
+    yamllint -s -c .yamllint.yaml "$TMP/iu-edited.yaml" "$TMP/app-edited.yaml" "$TMP/images-edited.yaml" \
+      || { echo "    edited files fail yamllint"; return 1; }
   fi
 )
-try "ci/gitops.sh: reads, ignoreTags + spec.info commits ([skip ci], bot author, retry-safe), edited files valid" \
+try "ci/gitops.sh: reads, ignoreTags + spec.info commits, rollback = 2 commits (ignoreTags, then tags; wrong order refused), [skip ci], bot author, edited files valid" \
   gitops_cases
 
 # --- Live (optional) ---------------------------------------------------------------------

@@ -8,6 +8,9 @@
 #   bash ci/argocd.sh deploy <app> <version> <sec>     refresh, sync, wait until <version> runs
 #   bash ci/argocd.sh wait-info <app> <name> <value> <sec>
 #                                                      wait until spec.info shows the value
+#   bash ci/argocd.sh wait-ignored <version> <sec>     rollback: wait until the LIVE
+#                                                      ImageUpdater ignores <version> and
+#                                                      the Image Updater has run with it
 # Environment (Jenkinsfile):
 #   ARGOCD_SERVER       argocd-server.argocd.svc.cluster.local:80 (inside the cluster)
 #   ARGOCD_OPTS         --plaintext --grpc-web (argocd-server serves plain HTTP)
@@ -16,8 +19,10 @@
 #   JQ                  path of jq (downloaded in stage "Prepare"; the argocd image has none)
 #
 # What "ci" may do (ArgoCD RBAC, argocd/install/values.yaml): get + sync on
-# the gitops-galaxy applications, get on bootstrap/root. A refresh is a "get",
-# stopping a running sync (terminate-op) is a "sync" (checked in the v3.6.6 source).
+# the gitops-galaxy applications, get (read + refresh) on bootstrap/root and
+# image-updater/image-updater, get on their AppProjects. A refresh is a "get",
+# stopping a running sync (terminate-op) is a "sync", reading one live resource
+# (app get-resource) is a "get" (checked in the v3.6.6 source).
 # Nothing here creates, edits or deletes an Application: they change only
 # through Git (ci/gitops.sh record).
 set -euo pipefail
@@ -140,11 +145,54 @@ wait_info() {
   done
 }
 
+# wait-ignored <version> <seconds> - rollback step between the two Git commits.
+# The ignoreTags commit is in Git, but the Image Updater reads ignoreTags from
+# the LIVE ImageUpdater object, which ArgoCD's Application "image-updater"
+# applies. Until then the Image Updater still allows <version> and would write
+# it back over the rollback tags. So, before the tags commit:
+#   1. refresh "image-updater" (auto-sync then applies the changed object)
+#   2. wait until the live object (argocd app get-resource = read straight
+#      from the cluster) has <version> in ignoreTags  -> time T
+#   3. wait until the Image Updater finished a run after T (status.lastCheckedAt
+#      > T). Its runs never overlap and each reads the object once at its
+#      start, so after this no run with the OLD ignoreTags is left. (A run
+#      that was already going at T could only write <version>, which Git
+#      still has: the Image Updater skips a commit that changes nothing.)
+# Exit 1 on timeout - the pipeline then writes the tags anyway and checks Git
+# again 60 s later.
+IU_APP=image-updater IU_KIND=ImageUpdater IU_NAME=app-dev
+wait_ignored() {
+  local version="$1" timeout="$2" start=$SECONDS seen="" json has checked app
+  argocd app get "$IU_APP" --refresh >/dev/null && echo "refresh requested: $IU_APP"
+  while true; do
+    if json="$(argocd app get-resource "$IU_APP" --kind "$IU_KIND" --resource-name "$IU_NAME" -o json 2>/dev/null)"; then
+      # shellcheck disable=SC2016  # $v is a jq variable
+      has="$("$JQ" -r --arg v "$version" '(.spec.applicationRefs[0].commonUpdateSettings.ignoreTags // []) | index($v) != null' <<<"$json")"
+      checked="$("$JQ" -r '.status.lastCheckedAt // ""' <<<"$json")"
+      if [[ "$has" == "true" && -z "$seen" ]]; then
+        seen="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        echo "  $((SECONDS - start)) s  live ImageUpdater $IU_NAME ignores $version (seen at $seen)"
+      fi
+      # RFC 3339 times in UTC ("...Z") compare correctly as text.
+      if [[ -n "$seen" && -n "$checked" && "$checked" > "$seen" ]]; then
+        echo "  $((SECONDS - start)) s  Image Updater ran with the new ignoreTags (lastCheckedAt $checked) - done"
+        return 0
+      fi
+    fi
+    app="$(argocd app get "$IU_APP" -o json 2>/dev/null \
+      | "$JQ" -r '"\(.status.sync.status) at \(.status.sync.revision[0:7]), operation \(.status.operationState.phase // "none")"' || echo "unknown")"
+    echo "  $((SECONDS - start)) s  $IU_APP: $app; live ignoreTags has $version: ${has:-?}; lastCheckedAt ${checked:-?} - waiting"
+    (( SECONDS - start >= timeout )) && { echo "TIMEOUT after $timeout s"; return 1; }
+    sleep 3
+  done
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   whoami)    whoami ;;
   refresh)   refresh "${1:?app}" ;;
   deploy)    deploy "${1:?app}" "${2:?version}" "${3:?seconds}" ;;
   wait-info) wait_info "${1:?app}" "${2:?name}" "${3:?value}" "${4:?seconds}" ;;
-  *) echo "usage: argocd.sh whoami|refresh <app>|deploy <app> <version> <sec>|wait-info <app> <name> <value> <sec>"; exit 2 ;;
+  wait-ignored) wait_ignored "${1:?version}" "${2:?seconds}" ;;
+  *) echo "usage: argocd.sh whoami|refresh <app>|deploy <app> <version> <sec>|wait-info <app> <name> <value> <sec>|wait-ignored <version> <sec>"; exit 2 ;;
 esac

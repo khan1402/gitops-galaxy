@@ -12,8 +12,10 @@
 #   - the build: test -> build -> scan -> publish X.Y.Z -> Image Updater commit ->
 #     ArgoCD sync -> health check -> result recorded in the Application
 #   - result SUCCESS; Docker Hub has both images X.Y.Z
-#   - Git: values-dev-images.yaml has X.Y.Z (commit by argocd-image-updater), the
-#     pipeline's own commit (jenkins-gitops-galaxy) updated spec.info of app-dev
+#   - Git: values-dev-images.yaml has X.Y.Z (commit by argocd-image-updater - every
+#     FORWARD update is the Image Updater's; Jenkins writes the tags only for a
+#     rollback, see jenkins-rollback.sh), the pipeline's own commit
+#     (jenkins-gitops-galaxy) updated spec.info of app-dev
 #   - app-dev is Synced/Healthy and runs X.Y.Z; the page through the Ingress shows it
 #   - the Application resource itself shows the result (spec.info, set from Git)
 #
@@ -82,7 +84,8 @@ run git --no-pager log -6 --format='%h  %<(22,trunc)%an  %s' FETCH_HEAD
 verify "values-dev-images.yaml on main has $version for both images" \
   test "$(git_image_versions)" = "$version $version"
 tag_author="$(git log -1 --format='%an' FETCH_HEAD -- "$IMAGES_FILE")"
-verify "the tag commit was made by the Image Updater (author '$tag_author')" test "$tag_author" = "argocd-image-updater"
+verify "the tag commit (forward update) was made by the Image Updater (author '$tag_author')" \
+  test "$tag_author" = "argocd-image-updater"
 info_author="$(git log -1 --format='%an' FETCH_HEAD -- argocd/apps/app-dev.yaml)"
 verify "spec.info of app-dev was committed by the pipeline (author '$info_author')" test "$info_author" = "jenkins-gitops-galaxy"
 

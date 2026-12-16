@@ -15,11 +15,29 @@
 #   bash ci/gitops.sh wait-images <want> <sec>  wait until both tags on main are <want>
 #   bash ci/gitops.sh wait-images '!<v>' <sec>  wait until both tags are the same and NOT <v>
 #   bash ci/gitops.sh record --build <text> --result <text> --message <title> [--ignore <version>]
+#   bash ci/gitops.sh rollback --failed <version> --build <text> --result <text> --message <title> <tags-file>...
+#        both image tags set to the rollback target (ci/rollback-target.sh).
+#        Refuses to run unless <version> is ALREADY in ignoreTags on main.
+#        Prints "<target> <commit>".
 #
-# Who writes what (one writer per file, see argocd/image-updater/app-dev.yaml):
-#   the Image Updater writes the image tags (values-dev-images.yaml) - never this script
-#   this script writes ONLY: ignoreTags in argocd/image-updater/app-dev.yaml and
-#   spec.info in argocd/apps/app-dev.yaml
+# A rollback is TWO commits, in this order (Jenkinsfile, rollback()):
+#   1. record --ignore <version>   ignoreTags only (+ spec.info)
+#   2. (ci/argocd.sh wait-ignored: the LIVE ImageUpdater ignores <version>)
+#   3. rollback                    the image tags
+# Reason: the Image Updater reads ignoreTags from the live ImageUpdater object,
+# which ArgoCD applies up to ~35 s after the commit. Tags written before that
+# would be overwritten with <version> again (it is still allowed then).
+# Until step 3, Git still has <version> as tags, so the Image Updater has
+# nothing to change.
+#
+# Who writes what (see argocd/image-updater/app-dev.yaml):
+#   values-dev-images.yaml (the image tags)
+#     forward updates: the Image Updater - never this script
+#     rollbacks:       this script ("rollback"), and ONLY to the version the
+#                      Image Updater itself would choose (ci/rollback-target.sh),
+#                      so the Image Updater agrees and writes nothing back
+#   ignoreTags in argocd/image-updater/app-dev.yaml: this script
+#   spec.info in argocd/apps/app-dev.yaml:         this script
 # Every commit of this script has "[skip ci]" in its title and the author
 # BOT_NAME, so the pipeline's loop guard never builds it again.
 #
@@ -32,6 +50,7 @@ IMAGES_FILE=charts/gitops-galaxy/values-dev-images.yaml
 IU_FILE=argocd/image-updater/app-dev.yaml
 APP_FILE=argocd/apps/app-dev.yaml
 GITOPS_DIR="${GITOPS_DIR:-$PWD/.gitops}"     # own clone of main, separate from the build checkout
+CI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # ci/ - for rollback-target.sh
 
 log() { echo "$*" >&2; }                     # progress to stderr; stdout carries the result
 
@@ -132,13 +151,25 @@ add_ignore() {
   mv "$file.new" "$file"
 }
 
-# check_edits <build> <result> [version]: the edited files are valid YAML and
-# hold exactly what was asked - a broken file is never pushed.
+# set_tags <file> <version>: both "tag:" lines of values-dev-images.yaml
+# (backend + frontend) to <version>. Everything else in the file - the header
+# comment, the repositories - stays as it is.
+set_tags() {
+  local file="$1" version="$2"
+  awk -v v="$version" '
+    /^[[:space:]]+tag:/ { sub(/tag:.*/, "tag: \"" v "\""); n++ }
+    { print }
+    END { if (n != 2) exit 1 }' "$file" > "$file.new" \
+    || { rm -f "$file.new"; log "ERROR: expected exactly 2 'tag:' lines in $file"; return 1; }
+  mv "$file.new" "$file"
+}
+
+# check_edits <build> <result> <ignore|""> <target|"">: the edited files are
+# valid YAML and hold exactly what was asked - a broken file is never pushed.
 check_edits() {
   python3 - "$GITOPS_DIR" "$@" <<'PY'
 import sys, yaml
-d, build, result = sys.argv[1], sys.argv[2], sys.argv[3]
-ignore = sys.argv[4] if len(sys.argv) > 4 else None
+d, build, result, ignore, target = sys.argv[1:6]
 app = yaml.safe_load(open(f"{d}/argocd/apps/app-dev.yaml"))
 info = {i["name"]: i["value"] for i in app["spec"]["info"]}
 clean = lambda s: s.replace('"', "").replace("\\", "")
@@ -149,49 +180,61 @@ tags = iu["spec"]["applicationRefs"][0]["commonUpdateSettings"]["ignoreTags"] or
 assert all(isinstance(t, str) for t in tags), tags
 if ignore:
     assert ignore in tags, tags
-print("    edited files are valid YAML; ignoreTags =", tags)
+msg = f"    edited files are valid YAML; ignoreTags = {tags}"
+if target:
+    img = yaml.safe_load(open(f"{d}/charts/gitops-galaxy/values-dev-images.yaml"))
+    now = (img["backend"]["image"]["tag"], img["frontend"]["image"]["tag"])
+    assert now == (target, target), now
+    msg += f"; image tags = {target}"
+print(msg)
 PY
 }
 
-# record: one commit with the new spec.info (and the new ignored version),
-# pushed to main. If someone pushed in between (the Image Updater), the push
-# is rejected: fetch again, redo the edits on top, push again (max 3 times).
-record() {
-  local build="" result="" message="" ignore=""
-  while [[ $# -gt 0 ]]; do
-    case "$1" in
-      --build)   build="$2"; shift 2 ;;
-      --result)  result="$2"; shift 2 ;;
-      --message) message="$2"; shift 2 ;;
-      --ignore)  ignore="$2"; shift 2 ;;
-      *) log "unknown option $1"; return 2 ;;
-    esac
-  done
-  [[ -n "$build" && -n "$result" && -n "$message" ]] || { log "record needs --build, --result and --message"; return 2; }
+# publish: ONE commit with the edits below, pushed to main. If someone pushed
+# in between (the Image Updater), the push is rejected: fetch again, redo the
+# edits on top of the new main, push again (max 3 times). The edits:
+#   always        spec.info "Pipeline build" / "Pipeline result" ($P_BUILD, $P_RESULT)
+#   $P_IGNORE     (record) add this version to ignoreTags
+#   $P_TAG_FILES  (rollback) set both image tags to the rollback target, which is
+#                 worked out AGAIN on every attempt from ignoreTags on main
+# Prints the commit on stdout that holds the result: the new commit, or the
+# current main when there was nothing to commit.
+P_BUILD="" P_RESULT="" P_MESSAGE="" P_IGNORE="" P_TARGET=""
+P_TAG_FILES=()
+publish() {
+  [[ -n "$P_BUILD" && -n "$P_RESULT" && -n "$P_MESSAGE" ]] || { log "needs --build, --result and --message"; return 2; }
   : "${BOT_NAME:?BOT_NAME is not set}" "${BOT_EMAIL:?BOT_EMAIL is not set}"
-  [[ "$message" == *"[skip ci]"* ]] || message="$message [skip ci]"
+  [[ "$P_MESSAGE" == *"[skip ci]"* ]] || P_MESSAGE="$P_MESSAGE [skip ci]"
 
-  local attempt
+  local attempt files=("$APP_FILE" "$IU_FILE")
   for attempt in 1 2 3; do
     fetch_main
     git -C "$GITOPS_DIR" checkout --quiet --force -B main FETCH_HEAD
-    set_info "$GITOPS_DIR/$APP_FILE" "Pipeline build" "$build"
-    set_info "$GITOPS_DIR/$APP_FILE" "Pipeline result" "$result"
-    if [[ -n "$ignore" ]]; then
-      if grep -qxF "$ignore" <<<"$(show "$IU_FILE" | yaml_get 'd["spec"]["applicationRefs"][0]["commonUpdateSettings"].get("ignoreTags") or []')"; then
-        log "    $ignore is already in ignoreTags"
+    set_info "$GITOPS_DIR/$APP_FILE" "Pipeline build" "$P_BUILD"
+    set_info "$GITOPS_DIR/$APP_FILE" "Pipeline result" "$P_RESULT"
+    if [[ -n "$P_IGNORE" ]]; then
+      if grep -qxF "$P_IGNORE" <<<"$(show "$IU_FILE" | yaml_get 'd["spec"]["applicationRefs"][0]["commonUpdateSettings"].get("ignoreTags") or []')"; then
+        log "    $P_IGNORE is already in ignoreTags"
       else
-        add_ignore "$GITOPS_DIR/$IU_FILE" "$ignore"
+        add_ignore "$GITOPS_DIR/$IU_FILE" "$P_IGNORE"
       fi
     fi
-    check_edits "$build" "$result" ${ignore:+"$ignore"} >&2
-    git -C "$GITOPS_DIR" add "$APP_FILE" "$IU_FILE"
+    if [[ ${#P_TAG_FILES[@]} -gt 0 ]]; then
+      # The same rule as the Image Updater, read from the EDITED ImageUpdater
+      # (with the failed version already ignored).
+      P_TARGET="$(bash "$CI_DIR/rollback-target.sh" "$GITOPS_DIR/$IU_FILE" "${P_TAG_FILES[@]}")"
+      set_tags "$GITOPS_DIR/$IMAGES_FILE" "$P_TARGET"
+      files+=("$IMAGES_FILE")
+    fi
+    check_edits "$P_BUILD" "$P_RESULT" "${P_IGNORE:-$P_FAILED}" "$P_TARGET" >&2
+    git -C "$GITOPS_DIR" add "${files[@]}"
     if git -C "$GITOPS_DIR" diff --cached --quiet; then
       log "    nothing changed - no commit needed"
+      git -C "$GITOPS_DIR" rev-parse HEAD
       return 0
     fi
     git -C "$GITOPS_DIR" -c user.name="$BOT_NAME" -c user.email="$BOT_EMAIL" \
-      commit --quiet -m "$message" -m "Jenkins build: $build" >&2
+      commit --quiet -m "$P_MESSAGE" -m "Jenkins build: $P_BUILD" >&2
     git -C "$GITOPS_DIR" --no-pager show --stat --format='    commit %h  %an  %s' HEAD >&2
     if git -C "$GITOPS_DIR" push --quiet origin HEAD:main >&2; then
       log "    pushed to main: $(git -C "$GITOPS_DIR" rev-parse --short=7 HEAD)"
@@ -205,6 +248,48 @@ record() {
   return 1
 }
 
+# parse_opts: the shared options --build --result --message (+ --ignore/--failed).
+P_FAILED=""
+parse_opts() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --build)            P_BUILD="$2"; shift 2 ;;
+      --result)           P_RESULT="$2"; shift 2 ;;
+      --message)          P_MESSAGE="$2"; shift 2 ;;
+      --ignore)           P_IGNORE="$2"; shift 2 ;;
+      --failed)           P_FAILED="$2"; shift 2 ;;
+      --*) log "unknown option $1"; return 2 ;;
+      *)                  P_TAG_FILES+=("$1"); shift ;;
+    esac
+  done
+}
+
+# record: spec.info (+ an ignored version), no image tags.
+record() {
+  parse_opts "$@"
+  [[ ${#P_TAG_FILES[@]} -eq 0 && -z "$P_FAILED" ]] || { log "record takes no tag files and no --failed (use rollback)"; return 2; }
+  publish
+}
+
+# rollback: both image tags set to the rollback target (+ spec.info). The
+# failed version must already be in ignoreTags on main (commit 1 of the
+# rollback, see the header) - otherwise the order is wrong: stop.
+rollback() {
+  parse_opts "$@"
+  [[ -n "$P_FAILED" && -z "$P_IGNORE" ]] || { log "rollback needs --failed <version> (and no --ignore)"; return 2; }
+  [[ ${#P_TAG_FILES[@]} -gt 0 ]] || { log "rollback needs the Docker Hub tag files (one per image)"; return 2; }
+  if ! grep -qxF "$P_FAILED" <<<"$(ignored)"; then
+    log "ERROR: $P_FAILED is not in ignoreTags on main - commit it first (record --ignore $P_FAILED)"
+    return 1
+  fi
+  local commit
+  commit="$(publish)"
+  # publish ran in a subshell ($(...)), so read the target from the checkout it
+  # left behind (= what is on main now), not from the old FETCH_HEAD.
+  P_TARGET="$(yaml_get 'd["backend"]["image"]["tag"]' < "$GITOPS_DIR/$IMAGES_FILE")"
+  echo "$P_TARGET ${commit:0:7}"
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   line)        line ;;
@@ -212,5 +297,6 @@ case "$cmd" in
   images)      images ;;
   wait-images) wait_images "${1:?want}" "${2:?seconds}" ;;
   record)      record "$@" ;;
-  *) log "usage: gitops.sh line|ignored|images|wait-images <want> <sec>|record ..."; exit 2 ;;
+  rollback)    rollback "$@" ;;
+  *) log "usage: gitops.sh line|ignored|images|wait-images <want> <sec>|record ...|rollback ..."; exit 2 ;;
 esac

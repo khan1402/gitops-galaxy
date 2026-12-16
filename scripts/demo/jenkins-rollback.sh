@@ -12,16 +12,21 @@
 #   2. the new pods crash; the Deployments stay on the old pods (maxUnavailable
 #      0, users keep a working page) and become Degraded after 60 s
 #      (progressDeadlineSeconds) - the pipeline DETECTS the failure
-#   3. ROLLBACK: the pipeline commits X.Y.Z into ignoreTags; the Image Updater
-#      writes the previous version back to Git; ArgoCD deploys it; health check
+#   3. ROLLBACK, two commits by the pipeline (author jenkins-gitops-galaxy):
+#      1/2 X.Y.Z into ignoreTags; the pipeline waits until the LIVE
+#          ImageUpdater ignores X.Y.Z
+#      2/2 both image tags back to the version the Image Updater itself would
+#          choose (= the previous one)
+#      ArgoCD deploys it; health check
 #   4. the build ends FAILED (the version was bad) with "ROLLBACK SUCCEEDED"
-# Checks afterwards: X.Y.Z in ignoreTags (Git and the live ImageUpdater),
-# values-dev-images.yaml back on the previous version, app-dev Synced/Healthy
-# on it, the page shows it, spec.info says "rolled back", the X.Y.Z image on
-# Docker Hub really has the broken start command.
+# Checks afterwards: both commits (author, order, which file each changed,
+# content), no Image Updater commit to the tags after 1/2 (it agrees), X.Y.Z
+# in ignoreTags of the live ImageUpdater, app-dev Synced/Healthy on the
+# previous version, the page shows it, spec.info says "rolled back", the X.Y.Z
+# image on Docker Hub really has the broken start command.
 #
-# Takes about 6-9 minutes (build + rollout + 60 s progress deadline + Image
-# Updater + rollback rollout). Progress lines are printed as it runs.
+# Takes about 6-9 minutes (build + rollout + 60 s progress deadline + rollback
+# rollout). Progress lines are printed as it runs.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -70,15 +75,40 @@ cmd="$(crane config "$DOCKERHUB_REPO_PREFIX-backend:$broken" | jq -c '.config.Cm
 echo "start command of $DOCKERHUB_REPO_PREFIX-backend:$broken: $cmd"
 verify "$broken was made to exit at start (DEMO_BROKEN in its command)" grep -q DEMO_BROKEN <<<"$cmd"
 
-step "Git (Gitea main): rollback through ignoreTags"
+step "Git (Gitea main): rollback = 2 commits by the pipeline"
 git fetch --quiet "$GIT_REPO_URL" main
-run git --no-pager log -6 --format='%h  %<(22,trunc)%an  %s' FETCH_HEAD
-git_ignored="$(git show FETCH_HEAD:argocd/image-updater/app-dev.yaml \
+run git --no-pager log -8 --format='%h  %<(22,trunc)%an  %s' FETCH_HEAD
+IU_FILE_GIT=argocd/image-updater/app-dev.yaml
+c1="$(git log -30 -F --grep="roll back app-dev 1/2 - ignore $broken (" --format=%H FETCH_HEAD | head -1)"
+c2="$(git log -30 -F --grep="roll back app-dev 2/2 - image tags back ($broken failed)" --format=%H FETCH_HEAD | head -1)"
+if [[ -z "$c1" || -z "$c2" ]]; then check 1 "both rollback commits for $broken found on main (1/2: ${c1:0:7}, 2/2: ${c2:0:7})"; finish; fi
+echo "1/2: $(git log -1 --format='%h  %an  %s' "$c1")"
+echo "2/2: $(git log -1 --format='%h  %an  %s' "$c2")"
+verify "both commits by jenkins-gitops-galaxy" \
+  test "$(git log -1 --format=%an "$c1") $(git log -1 --format=%an "$c2")" = "jenkins-gitops-galaxy jenkins-gitops-galaxy"
+verify "order: 1/2 (ignoreTags) comes before 2/2 (tags)" git merge-base --is-ancestor "$c1" "$c2"
+files1="$(git show --name-only --format= "$c1")"
+verify "1/2 changed ignoreTags ($IU_FILE_GIT) and NOT the tags" \
+  bash -c 'grep -qx "$1" <<<"$3" && ! grep -qx "$2" <<<"$3"' _ "$IU_FILE_GIT" "$IMAGES_FILE" "$files1"
+c1_ignored="$(git show "$c1:$IU_FILE_GIT" \
   | python3 -c 'import sys, yaml; print(" ".join(yaml.safe_load(sys.stdin)["spec"]["applicationRefs"][0]["commonUpdateSettings"]["ignoreTags"] or []))')"
-echo "ignoreTags in Git     : $git_ignored"
-verify "$broken is in ignoreTags in Git" grep -qw -- "$broken" <<<"$git_ignored"
+echo "ignoreTags in 1/2: $c1_ignored"
+verify "1/2 puts $broken into ignoreTags" grep -qw -- "$broken" <<<"$c1_ignored"
+# Every commit that changed the tags after 1/2. Normal: exactly one, the
+# pipeline's 2/2. Text-sort edge case (e.g. 1.0.9 -> 1.0.10, docs/build-log.md):
+# the Image Updater may write the SAME target first; 2/2 then changes no tags.
+tag_commits="$(git log --format='%h %an' "$c1..FETCH_HEAD" -- "$IMAGES_FILE")"
+echo "tag commits after 1/2: ${tag_commits:-none}"
+if [[ "$tag_commits" == "${c2:0:7} jenkins-gitops-galaxy" ]]; then
+  check 0 "the tags were set back by the pipeline's 2/2 commit, no Image Updater tag commit after 1/2"
+elif [[ "$broken" < "$before" && "$(wc -l <<<"$tag_commits")" -eq 1 && "$tag_commits" == *" argocd-image-updater" ]] \
+     && [[ "$(git_image_versions "${tag_commits%% *}")" == "$before $before" ]]; then
+  check 0 "text-sort edge case ($broken sorts before $before as text): the Image Updater wrote the same $before first"
+else
+  check 1 "the tags were set back ONLY by the pipeline's 2/2 commit (found: ${tag_commits:-none})"
+fi
+verify "values-dev-images.yaml on main is $before" test "$(git_image_versions)" = "$before $before"
 verify "$broken is in ignoreTags of the live ImageUpdater" grep -qx -- "$broken" <<<"$(ignored_versions)"
-verify "values-dev-images.yaml on main is back on $before" test "$(git_image_versions)" = "$before $before"
 
 step "Cluster and page"
 state="$(kubectl get application app-dev -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"

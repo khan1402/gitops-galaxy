@@ -1,9 +1,14 @@
 # values-dev-images.yaml - the image versions of the DEVELOPMENT environment.
 #
-# WRITTEN BY THE ARGOCD IMAGE UPDATER - do not edit by hand.
-# The Image Updater (argocd/image-updater/app-dev.yaml) commits a new tag here
-# when a newer 1.0.x image is on Docker Hub. The ArgoCD Application "app-dev"
-# reads this file after values-dev.yaml, so these lines win.
+# WRITTEN BY BOTS ONLY - do not edit by hand:
+#   forward updates: the ArgoCD Image Updater (argocd/image-updater/app-dev.yaml)
+#                    commits a new tag here when a newer 1.0.x image is on Docker Hub
+#   rollbacks:       the Jenkins pipeline (ci/gitops.sh rollback), only after the
+#                    failed version is ignored by the live ImageUpdater, and only
+#                    to the version the Image Updater itself would choose, so the
+#                    two agree
+# The ArgoCD Application "app-dev" reads this file after values-dev.yaml, so
+# these lines win.
 # Backend and frontend always run the same version.
 backend:
   image:

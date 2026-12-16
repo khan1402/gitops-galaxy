@@ -147,9 +147,20 @@ configs:
       # gitops-galaxy applications, and read/refresh the root app so a
       # pipeline commit to argocd/apps/ is picked up at once. No update,
       # create or delete: Applications change only through Git.
+      # Read/refresh image-updater/image-updater: during a rollback the
+      # pipeline refreshes it and reads the LIVE ImageUpdater object (argocd
+      # app get-resource = get) to know when the new ignoreTags is active.
+      # No sync, update or delete on it.
+      # "projects, get": every "argocd app get" (any -o format) also reads
+      # the Application's AppProject (for its sync windows), so read access to
+      # the projects of those apps is needed - read only, no change.
       p, role:ci, applications, get, gitops-galaxy/*, allow
       p, role:ci, applications, sync, gitops-galaxy/*, allow
       p, role:ci, applications, get, bootstrap/root, allow
+      p, role:ci, applications, get, image-updater/image-updater, allow
+      p, role:ci, projects, get, gitops-galaxy, allow
+      p, role:ci, projects, get, bootstrap, allow
+      p, role:ci, projects, get, image-updater, allow
       g, ci, role:ci
     # Policies match with glob patterns (e.g. gitops-galaxy/*).
     policy.matchMode: glob

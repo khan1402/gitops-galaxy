@@ -19,9 +19,12 @@
 //  8. Record in Git     spec.info of the Application app-dev (bot commit, [skip ci]);
 //                       the root app applies it - the pipeline manages the Application
 // A failure in 1-3 publishes nothing: app-dev keeps its version.
-// A failure in 4-7 starts the ROLLBACK: X.Y.Z is added to ignoreTags (Git), the
-// Image Updater writes the previous version back, ArgoCD deploys it, the health
-// check runs again. The build still ends FAILED - the new version was bad.
+// A failure in 4-7 starts the ROLLBACK, two Git commits: 1/2 adds X.Y.Z to
+// ignoreTags; after the live ImageUpdater has it, 2/2 sets both image tags to
+// the version the Image Updater itself would choose (highest allowed, not
+// ignored - ci/rollback-target.sh). ArgoCD deploys it, the health check runs again. The build still ends FAILED - the new version
+// was bad. (Image Updater v1.5.1 cannot roll back a CRASHING version by itself:
+// docs/build-log.md, Group 4.)
 //
 // Jenkins never uses kubectl: the build pod has no Kubernetes token. It changes
 // Git (ci/gitops.sh) and talks to ArgoCD with the argocd CLI and the token of
@@ -107,8 +110,11 @@ pipeline {
                             }
                         }
                         container('crane') {
-                            // Every tag of both images on Docker Hub (used versions).
-                            sh 'for c in backend frontend; do crane ls "$IMAGE_REPO_PREFIX-$c"; done > registry-tags.txt'
+                            // Every tag of both images on Docker Hub: one file per image
+                            // (a rollback target must exist for BOTH) + all together
+                            // (every used version, for the next free version).
+                            sh 'for c in backend frontend; do crane ls "$IMAGE_REPO_PREFIX-$c" > "registry-tags-$c.txt"; done; ' +
+                               'cat registry-tags-backend.txt registry-tags-frontend.txt > registry-tags.txt'
                         }
                         container('tools') {
                             script {
@@ -431,28 +437,75 @@ def recordInGit(String message, String ignore) {
     }
 }
 
-// Rollback through Git, the same path as every deploy:
-//   1. VERSION into ignoreTags (commit + push) - ArgoCD applies the changed
-//      ImageUpdater, and the Image Updater writes the highest version that is
-//      not ignored = the previous good one
-//   2. wait for that commit, deploy it with ArgoCD, health check
-//   3. record the result; the build ends FAILED in every case
+// Rollback through Git, the same path as every deploy. TWO commits (author
+// BOT_NAME, [skip ci]), in this order:
+//   1/2 VERSION into ignoreTags (+ spec.info "rolling back")
+//       then WAIT until the LIVE ImageUpdater ignores VERSION and the Image
+//       Updater has run with it (ci/argocd.sh wait-ignored). Until ArgoCD's
+//       app "image-updater" applies the object (up to ~35 s), the Image Updater
+//       still allows VERSION: tags written before that would be overwritten
+//       with VERSION again. During the wait Git still has VERSION as tags, so
+//       the Image Updater has nothing to change.
+//   2/2 both image tags in values-dev-images.yaml set to the rollback target =
+//       the version the Image Updater itself would choose (ci/rollback-target.sh).
+//       Why Jenkins writes the tags at all: with a crashing version the old pods
+//       keep running, so the Image Updater (v1.5.1) still sees the old version
+//       live, finds "nothing to update" and never writes it back. Because
+//       Jenkins writes exactly what the Image Updater would choose, the Image
+//       Updater agrees and writes nothing (confirmed live, docs/build-log.md).
+//   If the wait times out, 2/2 is written anyway and Git is checked again
+//   60 s later: if the Image Updater changed the tags, they are written once more.
+// Then: deploy the target with ArgoCD, health check, record the result.
+// The build ends FAILED in every case.
 def rollback() {
     echo ">>> [Rollback] ${env.VERSION} failed: ${env.FAIL_REASON}"
     env.ROLLBACK_OK = 'false'
     try {
         env.RESULT_TEXT = "FAILED: ${env.VERSION} - rolling back"
-        recordInGit("ci(jenkins): ignore ${env.VERSION} - deploy failed, roll back app-dev", env.VERSION)
+        String ignoreCommit = gitWrite('''
+            bash ci/gitops.sh record --ignore "$VERSION" \
+              --build "#$BUILD_NUMBER version $VERSION" \
+              --result "$RESULT_TEXT" \
+              --message "ci(jenkins): roll back app-dev 1/2 - ignore $VERSION (deploy failed)"
+        ''')
+        echo ">>> [Rollback] 1/2 main commit ${ignoreCommit.take(7)}: ${env.VERSION} is in ignoreTags"
         argocd('bash ci/argocd.sh refresh root')
-        echo ">>> [Rollback] ${env.VERSION} is in ignoreTags; waiting for the Image Updater to write the previous version"
-        container('tools') {
-            withCredentials([usernamePassword(credentialsId: 'gitea',
-                    usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
-                env.ROLLBACK_VERSION = sh(script: 'bash ci/gitops.sh wait-images "!$VERSION" 150',
-                                          returnStdout: true).trim().tokenize(' ')[0]
+
+        boolean liveIgnored = true
+        try {
+            argocd('bash ci/argocd.sh wait-ignored "$VERSION" 90')
+        } catch (err) {
+            liveIgnored = false
+            echo ">>> [Rollback] WARNING: the live ImageUpdater did not confirm ${env.VERSION} in ignoreTags " +
+                 "within 90 s - writing the tags anyway; Git is checked again after 60 s"
+        }
+
+        String tagsCmd = '''
+            bash ci/gitops.sh rollback --failed "$VERSION" \
+              --build "#$BUILD_NUMBER version $VERSION" \
+              --result "$RESULT_TEXT" \
+              --message "ci(jenkins): roll back app-dev 2/2 - image tags back ($VERSION failed)" \
+              registry-tags-backend.txt registry-tags-frontend.txt
+        '''
+        List out = gitWrite(tagsCmd).tokenize(' ')
+        env.ROLLBACK_VERSION = out[0]
+        echo ">>> [Rollback] 2/2 main commit ${out[1]}: image tags = ${env.ROLLBACK_VERSION} " +
+             "(app-dev ran ${env.PREVIOUS_VERSION} before this build)"
+
+        if (!liveIgnored) {
+            sleep(time: 60, unit: 'SECONDS')
+            String now = gitRead('bash ci/gitops.sh images')
+            if (now != "${env.ROLLBACK_VERSION} ${env.ROLLBACK_VERSION}") {
+                echo ">>> [Rollback] WARNING: main has the tags '${now}' instead of ${env.ROLLBACK_VERSION} " +
+                     "(the Image Updater wrote them back) - writing the rollback tags again, once"
+                out = gitWrite(tagsCmd).tokenize(' ')
+                env.ROLLBACK_VERSION = out[0]
+                echo ">>> [Rollback] 2/2 again: main commit ${out[1]}: image tags = ${env.ROLLBACK_VERSION}"
+            } else {
+                echo ">>> [Rollback] main still has ${env.ROLLBACK_VERSION} after 60 s - nothing written back"
             }
         }
-        echo ">>> [Rollback] Git has ${env.ROLLBACK_VERSION} again (app-dev ran ${env.PREVIOUS_VERSION} before this build)"
+
         argocd('bash ci/argocd.sh deploy "$APP" "$ROLLBACK_VERSION" 180')
         container('tools') {
             sh 'bash scripts/smoke-test.sh "$INGRESS_URL" "$ROLLBACK_VERSION"'
@@ -468,6 +521,26 @@ def rollback() {
         (env.ROLLBACK_OK == 'true' ? "rolled back to ${env.ROLLBACK_VERSION}" : 'rollback FAILED')
     error("Version ${env.VERSION} failed: ${env.FAIL_REASON}. " +
           (env.ROLLBACK_OK == 'true' ? "Automatic rollback to ${env.ROLLBACK_VERSION} succeeded." : 'Automatic rollback FAILED.'))
+}
+
+// gitWrite(script) / gitRead(script): run ci/gitops.sh in the tools container
+// with the write token / the read-only token; returns its stdout (trimmed).
+def gitWrite(String script) {
+    container('tools') {
+        withCredentials([usernamePassword(credentialsId: 'gitea-write',
+                usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+            return sh(script: script, returnStdout: true).trim()
+        }
+    }
+}
+
+def gitRead(String script) {
+    container('tools') {
+        withCredentials([usernamePassword(credentialsId: 'gitea',
+                usernameVariable: 'GIT_USERNAME', passwordVariable: 'GIT_PASSWORD')]) {
+            return sh(script: script, returnStdout: true).trim()
+        }
+    }
 }
 
 // Post the result to Slack. A missing credential or a Slack outage never fails the build.

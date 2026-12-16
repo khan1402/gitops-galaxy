@@ -10,11 +10,21 @@
 # charts/gitops-galaxy/values-dev-images.yaml on branch main (one Git commit).
 # ArgoCD then deploys that commit.
 #
-# Who writes what (one writer per line, no merge races):
-#   Image Updater  values-dev-images.yaml (the tags) - the ONLY writer of the tags
-#   Jenkins        ignoreTags below - adds a version that failed its deploy
-#                  (ci/gitops.sh record --ignore); the Image Updater then
-#                  writes the highest version that is NOT ignored = rollback
+# Who writes what:
+#   Image Updater  values-dev-images.yaml (the tags) - every FORWARD update
+#   Jenkins        on a failed deploy, two commits (Jenkinsfile, rollback()):
+#                  1/2 the version into ignoreTags below; then Jenkins waits
+#                      until the LIVE object (applied by ArgoCD, up to ~35 s
+#                      later) has it - before that, the Image Updater still
+#                      allows the version and would write it back
+#                  2/2 the tags in values-dev-images.yaml set to the version
+#                      the Image Updater itself would choose (highest allowed,
+#                      not ignored - ci/rollback-target.sh reads the rules from
+#                      this file). The Image Updater then finds that version
+#                      already set and writes nothing - the two never fight.
+#   Why Jenkins writes the rollback tags: with a CRASHING version the old pods
+#   keep running, so Image Updater v1.5.1 still sees the old version live,
+#   finds "nothing to update" and never writes it back (docs/build-log.md).
 #
 # List the ignored (rolled-back) versions:
 #   kubectl get imageupdater app-dev -n argocd \
@@ -53,8 +63,9 @@ spec:
         # Versions that must never be deployed again (rolled back by the
         # pipeline after a failed deploy). Both images share one version, so
         # one list for both. Glob patterns, e.g. "1.0.7".
-        # Written by Jenkins: it turns "ignoreTags: []" into a list and adds
-        # each new version as the first item ('- "X.Y.Z"', 2 spaces deeper).
+        # Written by Jenkins (ci/gitops.sh): it turns "ignoreTags: []" into a
+        # list and adds each new version as the first item ('- "X.Y.Z"', 2
+        # spaces deeper).
         # A changed list is a spec change, so the Image Updater checks app-dev
         # again at once (no wait for the 30 s interval).
         ignoreTags:

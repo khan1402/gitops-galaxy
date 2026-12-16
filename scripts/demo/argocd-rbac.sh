@@ -19,7 +19,10 @@
 #              (API-key account; no token exists - Image Updater v1.x uses the
 #              Kubernetes API, see argocd/install/values.yaml)
 #   ci         role:ci - the Jenkins pipeline: get + sync on the gitops-galaxy
-#              project, get on bootstrap/root (refresh after a pipeline commit);
+#              project, get on bootstrap/root (refresh after a pipeline commit)
+#              and image-updater/image-updater (rollback: read the live
+#              ImageUpdater), get on the AppProjects gitops-galaxy, bootstrap and
+#              image-updater ("argocd app get" reads the app's project too);
 #              token made by scripts/create-ci-token.sh
 #   guest      any user without a rule - policy.default is empty, so: nothing
 # Finishes in a few seconds.
@@ -87,7 +90,7 @@ can no  image-updater get    applications platform/database
 can no  image-updater update applications image-updater/image-updater
 can no  image-updater update projects     gitops-galaxy
 
-step "ci (Jenkins): get + sync on project gitops-galaxy, get on bootstrap/root - nothing else"
+step "ci (Jenkins): get + sync on project gitops-galaxy, get on bootstrap/root + image-updater/image-updater, read 3 AppProjects - nothing else"
 can yes ci            get    applications gitops-galaxy/app-dev
 can yes ci            sync   applications gitops-galaxy/app-dev
 can yes ci            get    applications bootstrap/root
@@ -97,10 +100,23 @@ can no  ci            create applications gitops-galaxy/new-app
 can no  ci            delete applications gitops-galaxy/app-dev
 can no  ci            override applications gitops-galaxy/app-dev
 can no  ci            get    applications platform/database
-can no  ci            get    applications image-updater/image-updater
+can yes ci            get    applications image-updater/image-updater
+can no  ci            sync   applications image-updater/image-updater
+can no  ci            update applications image-updater/image-updater
+can no  ci            delete applications image-updater/image-updater
+can no  ci            override applications image-updater/image-updater
+can no  ci            get    applications image-updater/other-app
 can no  ci            get    applications cicd/jenkins
 can no  ci            create exec        gitops-galaxy/app-dev
+can yes ci            get    projects     gitops-galaxy
+can yes ci            get    projects     bootstrap
+can yes ci            get    projects     image-updater
+can no  ci            update projects     image-updater
+can no  ci            get    projects     default
+can no  ci            get    projects     platform
 can no  ci            update projects     gitops-galaxy
+can no  ci            delete projects     bootstrap
+can no  ci            create projects     new-project
 can no  ci            get    repositories https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
 
 step "admin: everything (built-in role:admin, kept for setup only)"
