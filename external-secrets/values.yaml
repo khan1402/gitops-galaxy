@@ -1,0 +1,75 @@
+# values.yaml - values for the official External Secrets Operator Helm chart.
+#
+# Chart:     external-secrets 2.15.0 (External Secrets Operator v2.15.0)
+# Repo:      https://charts.external-secrets.io
+# Namespace: external-secrets
+#
+# Deployed by the ArgoCD Application "external-secrets"
+# (argocd/apps/external-secrets.yaml), chart from the official repo + this file.
+# Offline check (WSL laptop):
+#   helm template external-secrets external-secrets --repo https://charts.external-secrets.io \
+#     --version 2.15.0 -n external-secrets -f external-secrets/values.yaml
+#
+# What it does: the operator reads "ExternalSecret" objects (API
+# external-secrets.io/v1), fetches the values they name from Vault through a
+# "SecretStore", and writes them into normal Kubernetes Secrets. Pods keep
+# using normal Secrets; the values themselves live in Vault, not in Git.
+# Three pods: the controller, the admission webhook (rejects invalid
+# ExternalSecret/SecretStore objects) and the cert-controller (makes and
+# renews the webhook's TLS certificate).
+#
+# Only the values that differ from the chart defaults are set here.
+
+# --- Least privilege: only NAMESPACED stores ---------------------------------------
+# A ClusterSecretStore can be used from every namespace, so one store would
+# have to be allowed to read every Vault path. This project uses one
+# SecretStore per namespace instead, each with its own Vault role that can
+# read only that namespace's path (next steps). The cluster-wide kinds are
+# switched off: their types are not installed and the operator ignores them,
+# so nobody can create one. The same for the kinds this project does not use
+# (PushSecret = writing FROM Kubernetes INTO Vault; ClusterGenerator).
+# The chart requires both switches for each kind: crds.create<Kind> + process<Kind>.
+crds:
+  createClusterSecretStore: false
+  createClusterExternalSecret: false
+  createClusterGenerator: false
+  createClusterPushSecret: false
+  createPushSecret: false
+processClusterStore: false
+processClusterExternalSecret: false
+processClusterGenerator: false
+processClusterPushSecret: false
+processPushSecret: false
+
+# Small requests/limits for the three pods (no defaults in the chart). They
+# count against the "external-secrets" ResourceQuota (manifests/namespaces/quotas.yaml).
+resources:
+  requests:
+    cpu: 50m
+    memory: 96Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+webhook:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+certController:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 96Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+# Pod Security "restricted" (namespace external-secrets): the chart's defaults
+# already run every pod as non-root, without privilege escalation, without
+# Linux capabilities, read-only root filesystem, seccomp RuntimeDefault.
+# Nothing to change - checked with helm template (validate.sh, step 4).

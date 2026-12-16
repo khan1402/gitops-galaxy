@@ -1011,6 +1011,123 @@ Sources: docs/user-guide/helm.md and the hook code in
 
 ---
 
+## Group 5 - Multiple environments + secret management (Vault / External Secrets)
+
+Design agreed on 2026-12-16 (built in steps 5a-5f, each step live-tested
+before the next; a VM snapshot is taken between steps):
+- **Vault:** standalone, Raft integrated storage on a 1Gi volume, Shamir
+  1 share / threshold 1, manual unseal (scripts/vault-init.sh,
+  scripts/vault-unseal.sh). Not dev mode: dev mode keeps everything in memory
+  and loses it on every pod restart / VM boot.
+- **Environments:** three Application files (app-dev, app-staging, app-prod),
+  no ApplicationSet - Jenkins edits spec.info per file, and app-dev is not
+  migrated under an ApplicationSet on a live cluster.
+- **Promotion:** dev (Image Updater) -> staging -> prod by Jenkins commits,
+  only the version that passed dev; prod automatically after staging passes,
+  pipeline parameter `PROMOTE_TO_PROD` (default true).
+- **Scope:** DB credentials per environment through Vault + ESO first
+  (5a-5e). 5f (Jenkins secrets into Vault, rotation and isolation demos) is
+  built only after 5a-5e pass live.
+- **Steps:** 5a Vault + ESO installed (empty) · 5b init/unseal/configure ·
+  5c database secrets from Vault, pg_hba, managed roles · 5d chart +
+  staging/prod Applications · 5e Jenkins promotion · 5f extras.
+
+### Step 5a - Did
+- Namespaces `vault` and `external-secrets` (Pod Security restricted,
+  Prune=false/Delete=false), each with a ResourceQuota and a LimitRange;
+  `vault` is the only namespace besides `database` that may create a PVC
+  (one, max 1Gi).
+- AppProject `secrets` (argocd/projects/secrets.yaml): sources = the official
+  HashiCorp and External Secrets Helm repos + this repo; destinations = only
+  vault and external-secrets; kinds = exactly what the two charts render.
+- Application `vault` (wave 1): chart vault 0.35.0 (Vault 2.2.2), values in
+  vault/values.yaml. Application `external-secrets` (wave 1): chart
+  external-secrets 2.15.0 (ESO v2.15.0), values in external-secrets/values.yaml.
+- Vault UI Ingress `vault.192.168.0.122.nip.io` (manifests/ingress/ingress.yaml,
+  Application cluster-base); cluster-base may now deploy into vault and
+  external-secrets (quotas, Ingress).
+- deploy-all.sh and argocd-status.sh: the two new Applications in their lists.
+  argocd-rbac.sh: 6 new cases (developer / image-updater / ci cannot see
+  project `secrets`; admin can) - 61 cases.
+- validate.sh: renders both charts + kubeconform, checks that the chart
+  versions in validate.sh are the ones pinned in argocd/apps/ (all five
+  third-party charts), that ESO installs no cluster-wide store kinds, the
+  AppProject fence for both renders, and a new offline Pod Security
+  "restricted" check of the vault/ESO pod templates.
+
+### Step 5a - Decisions
+- **Versions checked on 2026-12-16** in the official Helm indexes (not from
+  memory): vault chart 0.35.0 (created 2026-11-30, appVersion 2.2.2),
+  external-secrets chart 2.15.0 (2026-11-10, appVersion v2.15.0). The ESO
+  v2.15.0 CRDs serve only `external-secrets.io/v1` (v1beta1 not served).
+  Vault's license is the Business Source License 1.1 (allowed for this use);
+  OpenBao is the MPL-licensed fork if that matters later.
+- **Vault readiness = "the server answers", also while sealed**
+  (`/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204`).
+  Checked in the source, not assumed: the root Application's sync waits for
+  the child Applications of a wave to be Healthy before the next wave
+  (argocd/install/values.yaml has the Application health check; in
+  gitops-engine `sync_context.go` tasks that are still "running" - not yet
+  Healthy - block the next wave; only the LAST wave is not waited for). With
+  the chart's default probe (`vault status`, fails while sealed) a sealed
+  Vault after each VM boot would freeze root at wave 1, and with it app-dev,
+  jenkins and image-updater (Jenkins' spec.info commits would never be
+  applied). Sealed/unsealed is checked where it matters: vault-status.sh
+  (5b) and the ExternalSecrets (5c+).
+- **Vault in wave 1, not last:** on a fresh install the database and app
+  (wave 2) will need Vault; a last-wave Vault would deadlock them.
+- **Raft config in `server.standalone.config`** (not `server.ha` with one
+  replica): no extra active/standby Services and no PodDisruptionBudget for
+  a single pod. The chart adds `disable_mlock = true` itself (checked in
+  `_helpers.tpl`), so no IPC_LOCK capability is needed and the pod meets
+  "restricted". `node_id = "vault-0"` is fixed so the Raft node id is
+  readable.
+- **updateStrategy OnDelete kept** (chart default): a values change never
+  restarts Vault by itself; every restart seals it, so a restart is a
+  deliberate manual step (delete vault-0, then vault-unseal.sh).
+- **Injector off, separate "vault-ui" Service off:** ESO copies secrets into
+  Kubernetes Secrets, so pods need no Vault sidecar; the UI is on the normal
+  `vault` Service and reached through the Ingress.
+- **ESO least privilege:** ClusterSecretStore, ClusterExternalSecret,
+  ClusterGenerator, ClusterPushSecret and PushSecret are switched off (both
+  the CRD and the controller switch, as the chart requires). One namespaced
+  SecretStore per namespace with its own Vault role comes in 5b/5c. Limit:
+  the ESO controller itself can still write Secrets in every namespace (chart
+  default; `scopedNamespace` supports only one namespace).
+- **ESO Application:** `ServerSideApply=true` (two CRDs are ~380 KB, above the
+  256 KB last-applied limit), ignoreDifferences on the webhook `caBundle` and
+  on the data of the Secret `external-secrets-webhook` (both written at
+  runtime by the cert-controller), like cnpg-operator.
+- **Quotas:** vault 250m / 512Mi requests, external-secrets 250m / 640Mi
+  (room for one extra pod of each during an upgrade). Total request quotas
+  now 12 of 14 CPU. **Changed from the design:** helm-demo stays at 1.5 CPU -
+  its worst case is ~0.9 CPU (3+2 frontend, 1+2 backend, hook + test pod),
+  and the values demo raises resources, so 1 CPU would leave no headroom for
+  the Group 1 demos.
+- **Free disk (live 2026-12-16):** 27G of 39G free on the VM; images 2.2 GB,
+  the Minikube node volume 6.2 GB. Step 5a adds two images (~0.3 GB) and a
+  1Gi volume.
+
+### Step 5a - Open points
+- pg_hba ordering (user lines vs CNPG's own replication/operator/local lines)
+  is verified in the CNPG source/docs for cluster chart 0.9.0 / operator
+  1.31.0 in step 5c, before any pg_hba line is written.
+- Watch on the first live sync: ArgoCD sometimes reports a StatefulSet with
+  volumeClaimTemplates as OutOfSync (fields the API server adds). The vault
+  chart's template sets apiVersion/kind on the claim, which avoids the usual
+  cause; if it still happens, the fix is an ignoreDifferences entry.
+- From 5c on, a sealed Vault after a VM boot makes the ExternalSecrets fail
+  to refresh (the existing Kubernetes Secrets stay). How that shows in
+  ArgoCD health (and whether root waits for it) is decided in 5c.
+
+## Review runbook notes
+Collected for the final README.
+- **After every VM boot: `bash scripts/vault-unseal.sh` (WSL laptop).** Vault
+  starts sealed after every restart; the apps keep their last Secrets, but
+  nothing new or rotated reaches them until Vault is unsealed. (From step 5b.)
+
+---
+
 ## Live-test checklist
 
 Run in order. Mark each line when it has passed on the live cluster.
@@ -1030,7 +1147,7 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: `bash scripts/demo/helm-values-demo.sh` → RESULT: PASS (run once as warm-up, then timed) - 24 s (reset skipped), 43 s (with reset), 2026-12-12
 - [x] WSL: `bash scripts/demo/helm-rollback.sh` → RESULT: PASS, history shows failed + "Rollback to N" - 37 s, diff = readiness path only, 2026-12-12
 - [x] WSL: `bash scripts/demo/helm-test.sh` → RESULT: PASS (2026-12-12)
-- [ ] Browser: http://helm-demo.192.168.0.122.nip.io/ shows "gitops galaxy 🌌" (page reachable through the Ingress: verified by curl in the demos; browser view not reported yet)
+- [x] Not needed, see the Group 1 demos: http://helm-demo.192.168.0.122.nip.io/ - the page through the Ingress is checked by curl in helm-values-demo.sh / helm-rollback.sh (browser view not separately reported)
 - [x] (after Group 2) WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS
 
 ### Group 2
@@ -1041,7 +1158,7 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: admin login with the initial password, `argocd repo list` → Successful
 - [x] WSL: `bash scripts/demo/argocd-status.sh` (logged in as developer) → RESULT: PASS, `argocd app list` shows only app-dev
 - [x] WSL: re-run argocd-status.sh after the fix (new check: developer sees only project gitops-galaxy)
-- [ ] WSL: argocd-status.sh right after a push → waits for the refresh, RESULT: PASS
+- [x] WSL: argocd-status.sh right after a push → waits for the refresh, RESULT: PASS ("Revisions differ ... refresh ... 1 s app-dev revision 69414dc Synced", 2026-12-16)
 - [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS
 - [x] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS, 23 s (first run: 1 FAIL, fixed - see Problem / Fix)
 - [x] WSL: `bash scripts/demo/argocd-prune-last.sh --push` → RESULT: PASS (new CM 3 s, rollout 21 s, old CM pruned 22 s)
@@ -1063,7 +1180,7 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: `bash scripts/demo/image-updater-ignore.sh` → every real check PASS (images_considered=2, images_updated=0, Git/cluster/page unchanged); the start check failed once (app-dev still Progressing ~70 s after the patch demo) - fixed: start checks now wait up to 60 s; one run got an empty page (curl blip) - fixed: page read retries 3x; runs 3 and 4 full PASS (34 s, 47 s)
 - [x] Gitea: the updater's commit shows author argocd-image-updater, message with [skip ci]
 - [x] Gitea: the helmvalues write-back keeps the header comment of values-dev-images.yaml
-- [ ] WSL: re-run `bash scripts/demo/image-updater-ignore.sh` right after the patch demo → start check waits, page read retries, RESULT: PASS
+- [x] Not needed, see Group 4: the start-check wait (wait_synced_healthy) and the page-read retries are exercised by every later demo run (jenkins-run.sh builds #23/#27, jenkins-rollback.sh build #30, argocd-status.sh) - the separate image-updater-ignore.sh re-run after the patch demo is skipped on purpose
 
 ### Group 4
 - [x] Gitea: new token with repository Read+Write -> `JENKINS_GIT_WRITE_TOKEN` in secrets.env (Jenkins pushed 15a61e7)
@@ -1090,3 +1207,15 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #30, 1.0.12 → 1.0.11) → RESULT: PASS, normal case (2/2 commit by jenkins-gitops-galaxy, all checks run)
 - [x] Browser: ArgoCD UI app-dev → Info shows "Pipeline build: #30 version 1.0.12" / "Pipeline result: FAILED: 1.0.12 - rolled back to 1.0.11" (2026-12-16)
 - [x] Slack: "Deployed" (1.0.11, build #27) and "Deploy failed - automatically rolled back" (1.0.12 -> 1.0.11, build #30) arrived (2026-12-16)
+
+### Group 5
+Step 5a - Vault + External Secrets Operator installed (Vault not initialized yet):
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline)
+- [ ] WSL: after the push: Applications `vault` and `external-secrets` Synced/Healthy, root Synced/Healthy
+- [ ] WSL: namespaces vault + external-secrets with Pod Security restricted, quota + LimitRange
+- [ ] WSL: vault-0 Running 1/1, PVC data-vault-0 Bound 1Gi; `vault status` → Initialized false, Sealed true, Storage Type raft, Version 2.2.2
+- [ ] WSL: http://vault.192.168.0.122.nip.io/v1/sys/health answers (HTTP 501 = not initialized)
+- [ ] WSL: ESO: 3 pods Running; CRDs secretstores + externalsecrets present, NO clustersecretstores / pushsecrets; webhook caBundle filled and the app stays Synced
+- [ ] WSL: `bash scripts/demo/argocd-status.sh` → RESULT: PASS (incl. vault, external-secrets)
+- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (61 cases)
+- [ ] WSL: Group 1-4 still fine: `bash scripts/demo/jenkins-status.sh`, `bash scripts/demo/image-updater-status.sh`, `bash scripts/demo/db-status.sh` → RESULT: PASS

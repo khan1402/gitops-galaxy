@@ -12,7 +12,9 @@
 #   3. Plain manifests, AppProjects, Applications: kubeconform -strict, with the
 #      CRD schemas of ArgoCD from the datreeio CRDs-catalog
 #   4. Third-party charts with this project's values (argo-cd, cloudnative-pg,
-#      cluster): render + kubeconform
+#      cluster, argocd-image-updater, vault, external-secrets): render +
+#      kubeconform; the pinned chart versions match the Applications; the
+#      vault/external-secrets pods meet Pod Security "restricted"
 #   5. AppProject fences: every object an Application would deploy is allowed
 #      by its AppProject (kind + namespace), as ArgoCD would check it
 #   6. ArgoCD RBAC: the rendered policy passes "argocd admin settings rbac
@@ -39,6 +41,8 @@ CNPG_OPERATOR_VERSION=0.30.0      # same as argocd/apps/cnpg-operator.yaml
 CNPG_CLUSTER_VERSION=0.9.0        # same as argocd/apps/database.yaml
 CNPG_REPO=https://cloudnative-pg.github.io/charts
 IMAGE_UPDATER_CHART_VERSION=1.5.3 # same as argocd/apps/image-updater.yaml
+VAULT_CHART_VERSION=0.35.0        # same as argocd/apps/vault.yaml
+ESO_CHART_VERSION=2.15.0          # same as argocd/apps/external-secrets.yaml
 
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
@@ -156,6 +160,75 @@ try "kubeconform ImageUpdater app-dev (schema from the chart's CRD, strict)" \
   kconform -schema-location "$TMP/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
     argocd/image-updater/app-dev.yaml
 { echo "---"; cat argocd/image-updater/app-dev.yaml; } >> "$TMP/image-updater.yaml"
+# Vault + External Secrets Operator (Group 5). --skip-tests: ArgoCD never
+# runs Helm test hooks (docs/build-log.md, Group 1), so they are not deployed.
+helm template vault vault --repo https://helm.releases.hashicorp.com --version "$VAULT_CHART_VERSION" \
+  -n vault -f vault/values.yaml --skip-tests > "$TMP/vault.yaml"
+try "kubeconform vault $VAULT_CHART_VERSION" kconform "$TMP/vault.yaml"
+helm template external-secrets external-secrets --repo https://charts.external-secrets.io \
+  --version "$ESO_CHART_VERSION" -n external-secrets -f external-secrets/values.yaml > "$TMP/eso.yaml"
+try "kubeconform external-secrets $ESO_CHART_VERSION (CRDs skipped)" \
+  kconform -skip CustomResourceDefinition "$TMP/eso.yaml"
+# pinned_in <file> <version>: the Application pins exactly the version checked here.
+pinned_in() { grep -qE "^\s+targetRevision: $2\s*$" "$1"; }
+pinned_all() {
+  pinned_in argocd/apps/vault.yaml "$VAULT_CHART_VERSION" \
+    && pinned_in argocd/apps/external-secrets.yaml "$ESO_CHART_VERSION" \
+    && pinned_in argocd/apps/cnpg-operator.yaml "$CNPG_OPERATOR_VERSION" \
+    && pinned_in argocd/apps/database.yaml "$CNPG_CLUSTER_VERSION" \
+    && pinned_in argocd/apps/image-updater.yaml "$IMAGE_UPDATER_CHART_VERSION"
+}
+try "chart versions checked here = the versions pinned in argocd/apps/" pinned_all
+# Only the namespaced stores exist (least privilege, external-secrets/values.yaml).
+eso_no_cluster_kinds() {
+  ! grep -qE '^\s+kind: (ClusterSecretStore|ClusterExternalSecret|ClusterGenerator|ClusterPushSecret|PushSecret)$' "$TMP/eso.yaml" \
+    && grep -qE '^\s+kind: SecretStore$' "$TMP/eso.yaml" && grep -qE '^\s+kind: ExternalSecret$' "$TMP/eso.yaml"
+}
+try "external-secrets: SecretStore + ExternalSecret types only, no cluster-wide stores / PushSecret" eso_no_cluster_kinds
+# restricted <file...>: every pod template meets the main rules of Pod
+# Security "restricted" (the namespaces enforce it - a violation would only
+# show live as pods that are never created).
+restricted() {
+  python3 - "$@" <<'PY'
+import sys, yaml
+errors = []
+for f in sys.argv[1:]:
+    for o in yaml.safe_load_all(open(f)):
+        if not o or o["kind"] not in ("Deployment", "StatefulSet", "Job", "Pod"):
+            continue
+        spec = o["spec"] if o["kind"] == "Pod" else o["spec"]["template"]["spec"]
+        name = f'{o["kind"]}/{o["metadata"]["name"]}'
+        psc = spec.get("securityContext") or {}
+        if spec.get("hostNetwork") or spec.get("hostPID") or spec.get("hostIPC"):
+            errors.append(f"{name}: host namespaces")
+        if any("hostPath" in v for v in spec.get("volumes") or []):
+            errors.append(f"{name}: hostPath volume")
+        for c in (spec.get("initContainers") or []) + spec["containers"]:
+            csc = c.get("securityContext") or {}
+            where = f'{name} container {c["name"]}'
+            if csc.get("privileged"):
+                errors.append(f"{where}: privileged")
+            if csc.get("allowPrivilegeEscalation") is not False:
+                errors.append(f"{where}: allowPrivilegeEscalation is not false")
+            if "ALL" not in ((csc.get("capabilities") or {}).get("drop") or []):
+                errors.append(f"{where}: capabilities.drop does not contain ALL")
+            if set((csc.get("capabilities") or {}).get("add") or []) - {"NET_BIND_SERVICE"}:
+                errors.append(f"{where}: adds capabilities")
+            if not csc.get("runAsNonRoot", psc.get("runAsNonRoot")):
+                errors.append(f"{where}: runAsNonRoot not set")
+            if csc.get("runAsUser", psc.get("runAsUser")) == 0:
+                errors.append(f"{where}: runs as UID 0")
+            seccomp = (csc.get("seccompProfile") or psc.get("seccompProfile") or {}).get("type")
+            if seccomp not in ("RuntimeDefault", "Localhost"):
+                errors.append(f"{where}: seccompProfile is not RuntimeDefault")
+for e in errors:
+    print("   ", e)
+sys.exit(1 if errors else 0)
+PY
+}
+if python3 -c 'import yaml' 2>/dev/null; then
+  try "Pod Security restricted: vault + external-secrets pods" restricted "$TMP/vault.yaml" "$TMP/eso.yaml"
+fi
 
 # --- 5. AppProject fences ---------------------------------------------------------------
 section "5. AppProject fences (kinds and namespaces each Application deploys)"
@@ -206,6 +279,8 @@ if python3 -c 'import yaml' 2>/dev/null; then
   try "cicd <- manifests/cicd" fence argocd/projects/cicd.yaml cicd manifests/cicd/*.yaml
   try "image-updater <- argocd-image-updater chart render + ImageUpdater" \
     fence argocd/projects/image-updater.yaml argocd "$TMP/image-updater.yaml"
+  try "secrets <- vault chart render" fence argocd/projects/secrets.yaml vault "$TMP/vault.yaml"
+  try "secrets <- external-secrets chart render" fence argocd/projects/secrets.yaml external-secrets "$TMP/eso.yaml"
   try "bootstrap <- argocd/apps + argocd/projects" \
     fence argocd/root-app.yaml argocd argocd/apps/*.yaml argocd/projects/*.yaml
 else

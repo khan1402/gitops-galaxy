@@ -17,8 +17,8 @@
 #   4. AppProjects (kubectl)          - the fences must exist before any
 #      Application refers to them (the root app manages them afterwards)
 #   5. Root Application (kubectl)     - from here on ArgoCD deploys everything
-#      from Git, wave by wave: cluster-base, cnpg-operator, database + app-dev,
-#      jenkins + image-updater (last)
+#      from Git, wave by wave: cluster-base, cnpg-operator + vault +
+#      external-secrets, database + app-dev, jenkins + image-updater (last)
 #   6. Wait until every Application is Synced and Healthy
 # Afterwards (once, needs an admin login to ArgoCD): scripts/create-ci-token.sh
 # - the token of the ArgoCD user "ci" for the Jenkins pipeline. ArgoCD makes
@@ -27,7 +27,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-APPS=(cluster-base cnpg-operator database app-dev jenkins image-updater)   # in sync-wave order
+APPS=(cluster-base cnpg-operator vault external-secrets database app-dev jenkins image-updater)   # in sync-wave order
 TIMEOUT=900                                                    # seconds for step 6
 
 for tool in kubectl helm argocd; do
@@ -57,7 +57,7 @@ for app in "${APPS[@]}" root; do   # root is Healthy only when all children are
     state="$(kubectl get application "$app" -n argocd \
                -o jsonpath='{.status.sync.status}/{.status.health.status}' 2>/dev/null || true)"
     if [[ "$state" == "Synced/Healthy" ]]; then
-      printf '    %-14s Synced/Healthy  (%d s)\n' "$app" $((SECONDS - start))
+      printf '    %-17s Synced/Healthy  (%d s)\n' "$app" $((SECONDS - start))
       break
     fi
     if (( SECONDS - start > TIMEOUT )); then

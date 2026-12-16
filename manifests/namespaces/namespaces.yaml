@@ -10,6 +10,9 @@
 #   app-prod     the app, production environment
 #   helm-demo    manual Helm demos (install / upgrade / rollback / test) -
 #                the only app namespace that is NOT deployed by ArgoCD
+#   vault             HashiCorp Vault (the secrets store, Group 5)
+#   external-secrets  External Secrets Operator (copies Vault data into
+#                     Kubernetes Secrets, Group 5)
 #
 # NOT here: "argocd". scripts/install-argocd.sh creates it, because ArgoCD
 # must never manage the namespace it runs in (a bad sync or a deleted
@@ -93,6 +96,28 @@ apiVersion: v1
 kind: Namespace
 metadata:
   name: helm-demo
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: vault
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: external-secrets
   labels:
     app.kubernetes.io/part-of: gitops-galaxy
     pod-security.kubernetes.io/enforce: restricted

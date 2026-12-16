@@ -77,6 +77,7 @@ step "developer: nothing outside project gitops-galaxy"
 can no  developer get      applications platform/database
 can no  developer get      applications cicd/jenkins
 can no  developer get      applications bootstrap/root
+can no  developer get      applications secrets/vault
 can no  developer get      clusters     https://kubernetes.default.svc
 can no  developer get      repositories https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
 
@@ -87,6 +88,7 @@ can no  image-updater sync   applications gitops-galaxy/app-dev
 can no  image-updater delete applications gitops-galaxy/app-dev
 can no  image-updater create applications gitops-galaxy/new-app
 can no  image-updater get    applications platform/database
+can no  image-updater get    applications secrets/vault
 can no  image-updater update applications image-updater/image-updater
 can no  image-updater update projects     gitops-galaxy
 
@@ -107,6 +109,8 @@ can no  ci            delete applications image-updater/image-updater
 can no  ci            override applications image-updater/image-updater
 can no  ci            get    applications image-updater/other-app
 can no  ci            get    applications cicd/jenkins
+can no  ci            get    applications secrets/vault
+can no  ci            get    applications secrets/external-secrets
 can no  ci            create exec        gitops-galaxy/app-dev
 can yes ci            get    projects     gitops-galaxy
 can yes ci            get    projects     bootstrap
@@ -114,6 +118,7 @@ can yes ci            get    projects     image-updater
 can no  ci            update projects     image-updater
 can no  ci            get    projects     default
 can no  ci            get    projects     platform
+can no  ci            get    projects     secrets
 can no  ci            update projects     gitops-galaxy
 can no  ci            delete projects     bootstrap
 can no  ci            create projects     new-project
@@ -121,6 +126,7 @@ can no  ci            get    repositories https://gitea.kood.tech/zeeshankhan/gi
 
 step "admin: everything (built-in role:admin, kept for setup only)"
 can yes admin     sync     applications platform/database
+can yes admin     sync     applications secrets/vault
 can yes admin     delete   applications gitops-galaxy/app-dev
 can yes admin     update   projects     gitops-galaxy
 

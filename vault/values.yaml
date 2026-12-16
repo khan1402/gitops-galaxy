@@ -1,0 +1,129 @@
+# values.yaml - values for the official HashiCorp Vault Helm chart.
+#
+# Chart:     vault 0.35.0 (Vault 2.2.2)
+# Repo:      https://helm.releases.hashicorp.com
+# Namespace: vault
+#
+# Deployed by the ArgoCD Application "vault" (argocd/apps/vault.yaml), which
+# combines the chart from the HashiCorp repo with this file from Git.
+# Offline check (WSL laptop):
+#   helm template vault vault --repo https://helm.releases.hashicorp.com \
+#     --version 0.35.0 -n vault -f vault/values.yaml
+#
+# What runs: ONE Vault server (standalone, no HA) that keeps its data in
+# Raft "integrated storage" on a small volume. Secrets written to Vault
+# survive pod restarts and VM reboots.
+#
+# Sealing: after every start (pod restart, VM boot) Vault is SEALED - it holds
+# the data encrypted and cannot read it until it gets the unseal key. The key
+# is never in Git or in the cluster: scripts/vault-init.sh (WSL laptop) creates
+# it once and keeps it in security/secrets/vault-init.json (gitignored);
+# scripts/vault-unseal.sh unseals after a boot. Both come in the next step.
+#
+# Only the values that differ from the chart defaults are set here.
+
+# The Agent Injector (sidecars that copy secrets into pods) is not used: the
+# External Secrets Operator (external-secrets/values.yaml) copies Vault data
+# into Kubernetes Secrets instead, so the app pods need no Vault client.
+injector:
+  enabled: false
+
+server:
+  # Pinned explicitly (the same as the chart's appVersion), so a chart upgrade
+  # never changes the Vault version by surprise.
+  image:
+    repository: hashicorp/vault
+    tag: "2.2.2"
+
+  # Chart default, kept on purpose: a change of this file does NOT restart
+  # Vault by itself. Every restart seals Vault, so a restart is a manual step:
+  #   kubectl -n vault delete pod vault-0   (then scripts/vault-unseal.sh)
+  updateStrategyType: OnDelete
+
+  # Small: one server, a handful of secrets. Requests count against the
+  # "vault" ResourceQuota (manifests/namespaces/quotas.yaml).
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  # Ready = "the Vault server process answers", ALSO when it is sealed or not
+  # initialized yet (sealedcode/uninitcode 204 = a success code for the probe).
+  # Why: the root Application syncs in waves and waits until the child
+  # Applications of a wave are Healthy (argocd/install/values.yaml, health
+  # check for Applications). With the chart's default probe ("vault status",
+  # fails while sealed), a sealed Vault after every VM boot would stop the
+  # root Application at Vault's wave - and with it every later wave (app-dev,
+  # jenkins, image-updater). Whether Vault is sealed is shown where it
+  # matters: scripts/demo/vault-status.sh and the ExternalSecrets (next steps).
+  readinessProbe:
+    enabled: true
+    path: "/v1/sys/health?standbyok=true&sealedcode=204&uninitcode=204"
+
+  # The Raft data. 1Gi is far more than a few secrets need; the chart default
+  # (10Gi) would waste the VM's disk. "standard" = Minikube's default
+  # StorageClass (dynamic provisioning, like the database).
+  dataStorage:
+    enabled: true
+    size: 1Gi
+    storageClass: standard
+
+  # Pod Security "restricted" (namespace vault, manifests/namespaces/):
+  # non-root, no privilege escalation, no Linux capabilities, the default
+  # seccomp profile. UID 100 / GID 1000 = the "vault" user of the image.
+  # fsGroup makes the data volume writable for that user. No IPC_LOCK
+  # capability is needed: the chart adds "disable_mlock = true" to the config
+  # (recommended by HashiCorp for Raft storage).
+  statefulSet:
+    securityContext:
+      pod:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      container:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+
+  # The Vault Kubernetes auth method (configured by vault-init.sh) asks the
+  # Kubernetes API whether a ServiceAccount token is valid (TokenReview).
+  # This ClusterRoleBinding to "system:auth-delegator" gives Vault exactly
+  # that right. Chart default, written here because the design relies on it.
+  authDelegator:
+    enabled: true
+
+  standalone:
+    enabled: true
+    # Raft integrated storage on one node, instead of the chart's "file"
+    # storage: Raft is the storage HashiCorp recommends and supports, and the
+    # same setup grows to more nodes later.
+    # tls_disable: plain HTTP inside the cluster and behind the Ingress, like
+    # ArgoCD (argocd/install/values.yaml) - only reachable on the home network.
+    # vault-init.sh talks to Vault through "kubectl port-forward" (localhost),
+    # so the root token never crosses the network.
+    # cluster_addr comes from the chart (VAULT_CLUSTER_ADDR, the pod's own name).
+    config: |-
+      ui = true
+
+      listener "tcp" {
+        tls_disable     = 1
+        address         = "[::]:8200"
+        cluster_address = "[::]:8201"
+      }
+
+      storage "raft" {
+        path    = "/vault/data"
+        node_id = "vault-0"
+      }
+
+# The web UI is served by the normal "vault" Service (ui = true above); the
+# Ingress for vault.192.168.0.122.nip.io is in manifests/ingress/ingress.yaml,
+# next to the other tool UIs. No extra "vault-ui" Service is needed.
+ui:
+  enabled: false

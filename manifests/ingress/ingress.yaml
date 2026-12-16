@@ -8,6 +8,9 @@
 #   http://jenkins.192.168.0.122.nip.io/   Jenkins
 #   http://argocd.192.168.0.122.nip.io/    ArgoCD UI, and the argocd CLI:
 #                                          argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext
+#   http://vault.192.168.0.122.nip.io/     Vault UI (log in with a Vault token).
+#                                          Scripts never use this address: they
+#                                          reach Vault through kubectl port-forward
 #
 # The app's own Ingress is part of the Helm chart (charts/gitops-galaxy),
 # one per environment, so it is not in this file.
@@ -63,5 +66,28 @@ spec:
               service:
                 # Service created by the argo-cd Helm chart; port "http" = 80
                 name: argocd-server
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: vault
+  namespace: vault
+  labels:
+    app.kubernetes.io/name: vault
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: vault.192.168.0.122.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                # Service created by the vault Helm chart; port "http" = 8200
+                name: vault
                 port:
                   name: http

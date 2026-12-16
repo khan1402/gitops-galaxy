@@ -19,12 +19,14 @@
 #            the node has (overcommit): not every pod uses its limit at once.
 #
 # Sum of the request quotas: 3 x app (1.5 CPU) + helm-demo (1.5) + database (1)
-# + cicd (3) + argocd (1.5, install-argocd.sh) = 11.5 CPU of 14, leaving room
-# for kube-system and the ingress controller. CPU is the limit, not memory:
+# + cicd (3) + argocd (1.5, install-argocd.sh) + vault (0.25)
+# + external-secrets (0.25) = 12 CPU of 14, leaving room for kube-system and
+# the ingress controller. CPU is the limit, not memory:
 # the request quotas add up to less than 20 GiB of 124 GiB.
 #
-# Disk is the tight resource on this VM: only "database" may create volumes
-# (PVCs), each at most 2Gi. The Jenkins volume in "cicd" is a fixed 5Gi PV.
+# Disk is the tight resource on this VM: only "database" (each at most 2Gi)
+# and "vault" (one volume, 1Gi) may create volumes (PVCs). The Jenkins volume
+# in "cicd" is a fixed 5Gi PV.
 
 # --- App environments: app-dev, app-staging, app-prod, helm-demo --------------------
 # Worst case per namespace (numbers from the chart's values.yaml):
@@ -250,3 +252,80 @@ spec:
       defaultRequest: { cpu: 50m, memory: 64Mi }
       default: { cpu: 500m, memory: 256Mi }
       max: { cpu: "2", memory: 2Gi }      # the largest: Jenkins and Kaniko
+
+---
+# --- vault ---------------------------------------------------------------------------
+# One Vault server (vault/values.yaml): 100m / 128Mi requested, 500m / 256Mi
+# limit, and its Raft data volume (1Gi). The chart's test pod is never run by
+# ArgoCD (Helm test hooks are ignored, docs/build-log.md Group 1).
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: vault
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "3"
+    requests.cpu: 250m
+    requests.memory: 512Mi
+    limits.cpu: "1"
+    limits.memory: 1Gi
+    persistentvolumeclaims: "1"     # only data-vault-0 (Raft storage)
+    requests.storage: 1Gi
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: vault
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 512Mi }
+    - type: PersistentVolumeClaim
+      max: { storage: 1Gi }
+
+---
+# --- external-secrets ----------------------------------------------------------------
+# Three pods (external-secrets/values.yaml): controller 50m / 96Mi, webhook
+# 20m / 64Mi, cert-controller 20m / 96Mi requested; limits 500m+200m+200m /
+# 256+128+256 Mi. Room for one extra pod of each during an upgrade.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: compute
+  namespace: external-secrets
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  hard:
+    pods: "6"
+    requests.cpu: 250m
+    requests.memory: 640Mi
+    limits.cpu: "2"
+    limits.memory: 1536Mi
+    persistentvolumeclaims: "0"     # the operator keeps no data
+    services.nodeports: "0"
+    services.loadbalancers: "0"
+---
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: defaults
+  namespace: external-secrets
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 20m, memory: 64Mi }
+      default: { cpu: 200m, memory: 128Mi }
+      max: { cpu: "1", memory: 512Mi }

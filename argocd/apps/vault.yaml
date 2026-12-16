@@ -1,0 +1,45 @@
+# vault.yaml - ArgoCD Application "vault": HashiCorp Vault, the secrets store.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Two sources (multi-source Application):
+#   1. the official chart vault 0.35.0 (Vault 2.2.2), pinned
+#   2. this repo, only as "$values": vault/values.yaml
+#
+# ArgoCD deploys the Vault SERVER only. Vault's content (secrets, policies,
+# auth methods) is not Kubernetes objects: scripts/vault-init.sh (WSL laptop)
+# initializes, unseals and configures it, so no secret value is ever in Git.
+#
+# "Healthy" here means "the Vault server answers" - also while it is sealed
+# (readiness probe in vault/values.yaml; the reason is written there).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: vault
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "1"     # before database/app-dev (wave 2), which will read secrets from it
+spec:
+  project: secrets
+  sources:
+    - repoURL: https://helm.releases.hashicorp.com
+      chart: vault
+      targetRevision: 0.35.0
+      helm:
+        releaseName: vault
+        valueFiles:
+          - $values/vault/values.yaml
+    - repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+      targetRevision: main
+      ref: values
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: vault
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    retry:
+      limit: 5
+      backoff: { duration: 5s, factor: 2, maxDuration: 1m }

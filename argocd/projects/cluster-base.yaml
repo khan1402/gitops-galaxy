@@ -29,6 +29,8 @@ spec:
     - { server: https://kubernetes.default.svc, namespace: app-staging }
     - { server: https://kubernetes.default.svc, namespace: app-prod }
     - { server: https://kubernetes.default.svc, namespace: helm-demo }
+    - { server: https://kubernetes.default.svc, namespace: vault }             # quota + Vault UI Ingress
+    - { server: https://kubernetes.default.svc, namespace: external-secrets }  # quota
   clusterResourceWhitelist:
     - { group: "", kind: Namespace }
     - { group: "", kind: PersistentVolume }          # Jenkins home (fixed hostPath volume)
