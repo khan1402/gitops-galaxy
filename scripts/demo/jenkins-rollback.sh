@@ -19,8 +19,15 @@
 #          choose (= the previous one)
 #      ArgoCD deploys it; health check
 #   4. the build ends FAILED (the version was bad) with "ROLLBACK SUCCEEDED"
+#      2/2 makes no commit when main already has that version - the
+#          text-sort edge case below; the log then says "2/2: no commit needed"
 # Checks afterwards: both commits (author, order, which file each changed,
-# content), no Image Updater commit to the tags after 1/2 (it agrees), X.Y.Z
+# content), no Image Updater commit to the tags after 1/2 (it agrees).
+# Accepted exception, labelled EDGE CASE: X.Y.Z sorts before the previous
+# version as text (1.0.10 < 1.0.9), the Image Updater writes the previous
+# version itself after 1/2, so there is no 2/2 commit and exactly ONE tag
+# commit by argocd-image-updater (docs/build-log.md, build #25). In both cases
+# all further checks run: X.Y.Z
 # in ignoreTags of the live ImageUpdater, app-dev Synced/Healthy on the
 # previous version, the page shows it, spec.info says "rolled back", the X.Y.Z
 # image on Docker Hub really has the broken start command.
@@ -81,31 +88,46 @@ run git --no-pager log -8 --format='%h  %<(22,trunc)%an  %s' FETCH_HEAD
 IU_FILE_GIT=argocd/image-updater/app-dev.yaml
 c1="$(git log -30 -F --grep="roll back app-dev 1/2 - ignore $broken (" --format=%H FETCH_HEAD | head -1)"
 c2="$(git log -30 -F --grep="roll back app-dev 2/2 - image tags back ($broken failed)" --format=%H FETCH_HEAD | head -1)"
-if [[ -z "$c1" || -z "$c2" ]]; then check 1 "both rollback commits for $broken found on main (1/2: ${c1:0:7}, 2/2: ${c2:0:7})"; finish; fi
-echo "1/2: $(git log -1 --format='%h  %an  %s' "$c1")"
-echo "2/2: $(git log -1 --format='%h  %an  %s' "$c2")"
-verify "both commits by jenkins-gitops-galaxy" \
-  test "$(git log -1 --format=%an "$c1") $(git log -1 --format=%an "$c2")" = "jenkins-gitops-galaxy jenkins-gitops-galaxy"
-verify "order: 1/2 (ignoreTags) comes before 2/2 (tags)" git merge-base --is-ancestor "$c1" "$c2"
-files1="$(git show --name-only --format= "$c1")"
-verify "1/2 changed ignoreTags ($IU_FILE_GIT) and NOT the tags" \
-  bash -c 'grep -qx "$1" <<<"$3" && ! grep -qx "$2" <<<"$3"' _ "$IU_FILE_GIT" "$IMAGES_FILE" "$files1"
-c1_ignored="$(git show "$c1:$IU_FILE_GIT" \
-  | python3 -c 'import sys, yaml; print(" ".join(yaml.safe_load(sys.stdin)["spec"]["applicationRefs"][0]["commonUpdateSettings"]["ignoreTags"] or []))')"
-echo "ignoreTags in 1/2: $c1_ignored"
-verify "1/2 puts $broken into ignoreTags" grep -qw -- "$broken" <<<"$c1_ignored"
-# Every commit that changed the tags after 1/2. Normal: exactly one, the
-# pipeline's 2/2. Text-sort edge case (e.g. 1.0.9 -> 1.0.10, docs/build-log.md):
-# the Image Updater may write the SAME target first; 2/2 then changes no tags.
-tag_commits="$(git log --format='%h %an' "$c1..FETCH_HEAD" -- "$IMAGES_FILE")"
-echo "tag commits after 1/2: ${tag_commits:-none}"
-if [[ "$tag_commits" == "${c2:0:7} jenkins-gitops-galaxy" ]]; then
-  check 0 "the tags were set back by the pipeline's 2/2 commit, no Image Updater tag commit after 1/2"
-elif [[ "$broken" < "$before" && "$(wc -l <<<"$tag_commits")" -eq 1 && "$tag_commits" == *" argocd-image-updater" ]] \
-     && [[ "$(git_image_versions "${tag_commits%% *}")" == "$before $before" ]]; then
-  check 0 "text-sort edge case ($broken sorts before $before as text): the Image Updater wrote the same $before first"
+# Every commit that changed the tags after 1/2. Normal case: exactly one,
+# the pipeline's 2/2. Text-sort edge case (e.g. 1.0.9 -> 1.0.10,
+# docs/build-log.md, build #25): the Image Updater writes the SAME target
+# first, so 2/2 has nothing to change and makes NO commit. Neither case stops
+# the demo: the live ignoreTags, cluster, page and spec.info checks below
+# always run.
+if [[ -z "$c1" ]]; then
+  check 1 "1/2 commit 'roll back app-dev 1/2 - ignore $broken' found on main"
+  tag_commits=""
 else
-  check 1 "the tags were set back ONLY by the pipeline's 2/2 commit (found: ${tag_commits:-none})"
+  echo "1/2: $(git log -1 --format='%h  %an  %s' "$c1")"
+  verify "1/2 is by jenkins-gitops-galaxy" test "$(git log -1 --format=%an "$c1")" = "jenkins-gitops-galaxy"
+  files1="$(git show --name-only --format= "$c1")"
+  verify "1/2 changed ignoreTags ($IU_FILE_GIT) and NOT the tags" \
+    bash -c 'grep -qx "$1" <<<"$3" && ! grep -qx "$2" <<<"$3"' _ "$IU_FILE_GIT" "$IMAGES_FILE" "$files1"
+  c1_ignored="$(git show "$c1:$IU_FILE_GIT" \
+    | python3 -c 'import sys, yaml; print(" ".join(yaml.safe_load(sys.stdin)["spec"]["applicationRefs"][0]["commonUpdateSettings"]["ignoreTags"] or []))')"
+  echo "ignoreTags in 1/2: $c1_ignored"
+  verify "1/2 puts $broken into ignoreTags" grep -qw -- "$broken" <<<"$c1_ignored"
+  tag_commits="$(git log --format='%h %an' "$c1..FETCH_HEAD" -- "$IMAGES_FILE")"
+fi
+echo "tag commits after 1/2: ${tag_commits:-none}"
+if [[ -n "$c2" ]]; then
+  echo "2/2: $(git log -1 --format='%h  %an  %s' "$c2")"
+  verify "2/2 is by jenkins-gitops-galaxy" test "$(git log -1 --format=%an "$c2")" = "jenkins-gitops-galaxy"
+  if [[ -n "$c1" ]]; then
+    verify "order: 1/2 (ignoreTags) comes before 2/2 (tags)" git merge-base --is-ancestor "$c1" "$c2"
+  fi
+  verify "normal case: the tags were set back ONLY by the pipeline's 2/2 commit (found: ${tag_commits:-none})" \
+    test "$tag_commits" = "${c2:0:7} jenkins-gitops-galaxy"
+elif [[ -n "$c1" && "$broken" < "$before" && "$(wc -l <<<"$tag_commits")" -eq 1 \
+        && "$tag_commits" == *" argocd-image-updater" \
+        && "$(git_image_versions "${tag_commits%% *}")" == "$before $before" ]]; then
+  echo "EDGE CASE (text sort): $broken sorts before $before as text, so after 1/2 the Image Updater"
+  echo "wrote $before itself (commit ${tag_commits%% *}); the pipeline's 2/2 had nothing to change."
+  check 0 "edge case: no 2/2 commit, ONE tag commit after 1/2 by argocd-image-updater that sets $before"
+  verify "the pipeline log says '2/2: no commit needed - main already has $before'" \
+    grep -qF "2/2: no commit needed - main already has $before" <<<"$log"
+else
+  check 1 "tags set back by the pipeline's 2/2 commit, or (edge case) by ONE Image Updater commit to $before (2/2: none, tag commits: ${tag_commits:-none})"
 fi
 verify "values-dev-images.yaml on main is $before" test "$(git_image_versions)" = "$before $before"
 verify "$broken is in ignoreTags of the live ImageUpdater" grep -qx -- "$broken" <<<"$(ignored_versions)"

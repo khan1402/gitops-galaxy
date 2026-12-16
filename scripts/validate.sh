@@ -451,8 +451,8 @@ PY
   [[ "$(bash ci/gitops.sh images)" == "$tags" ]] || { echo "    rollback 1/2: tags changed"; return 1; }
   # 2/2: the tags = 1.0.4 (highest allowed, not ignored, in BOTH images).
   out="$(rb_tags 2>/dev/null)" || { echo "    rollback 2/2"; return 1; }
-  [[ "${out%% *}" == "1.0.4" ]] || { echo "    rollback target: '$out'"; return 1; }
-  [[ "${out#* }" == "$(git -C "$bare" rev-parse --short=7 main)" ]] || { echo "    rollback 2/2: printed commit"; return 1; }
+  [[ "$out" == "1.0.4|$(git -C "$bare" rev-parse --short=7 main)|new|jenkins-gitops-galaxy" ]] \
+    || { echo "    rollback 2/2 output: '$out'"; return 1; }
   [[ "$(bash ci/gitops.sh images)" == "1.0.4 1.0.4" ]] || { echo "    rollback 2/2: image tags"; return 1; }
   [[ "$(bash ci/gitops.sh ignored | xargs)" == "1.0.5 9.9.2 9.9.1" ]] || { echo "    rollback: ignoreTags"; return 1; }
   # 2/2 changes only the tags (spec.info already says "rolling back" since 1/2).
@@ -466,7 +466,26 @@ PY
   # The same again (the 60 s re-check found nothing to do): no commit, same answer.
   out="$(rb_tags again 2>"$TMP/rb-err.txt")" || { echo "    rollback again"; return 1; }
   grep -q "nothing changed" "$TMP/rb-err.txt" || { echo "    rollback again should change nothing"; return 1; }
-  [[ "${out%% *}" == "1.0.4" ]] || { echo "    rollback again: '$out'"; return 1; }
+  [[ "$out" == "1.0.4|$(git -C "$bare" rev-parse --short=7 main)|none|jenkins-gitops-galaxy" ]] \
+    || { echo "    rollback again output: '$out'"; return 1; }
+  # Text-sort edge case: 1.0.4 fails; after 1/2 the Image Updater itself
+  # writes the target 1.0.3 first. 2/2 then has nothing to do and must say
+  # who set the tags (no misleading "2/2 main commit ...").
+  bash ci/gitops.sh record --ignore 1.0.4 --build "#4 version 1.0.4" --result "FAILED: 1.0.4 - rolling back" \
+    --message "ci(jenkins): roll back app-dev 1/2 - ignore 1.0.4 (deploy failed)" >/dev/null 2>&1 || { echo "    edge 1/2"; return 1; }
+  git clone --quiet "$bare" "$TMP/updater-clone"
+  sed -i 's/tag: "1.0.4"/tag: "1.0.3"/' "$TMP/updater-clone/charts/gitops-galaxy/values-dev-images.yaml"
+  git -C "$TMP/updater-clone" -c user.name=argocd-image-updater -c user.email=argocd-image-updater@gitops-galaxy.local \
+    commit --quiet -am "chore(image-updater): app-dev images [skip ci]"
+  git -C "$TMP/updater-clone" push --quiet origin HEAD:main
+  out="$(bash ci/gitops.sh rollback --failed 1.0.4 --build "#4 version 1.0.4" --result "FAILED: 1.0.4 - rolling back" \
+    --message "ci(jenkins): roll back app-dev 2/2 - image tags back (1.0.4 failed)" \
+    "$TMP/rb-backend.txt" "$TMP/rb-frontend.txt" 2>"$TMP/rb-err.txt")" || { echo "    edge 2/2"; return 1; }
+  [[ "$out" == "1.0.3|$(git -C "$bare" rev-parse --short=7 main)|none|argocd-image-updater" ]] \
+    || { echo "    edge 2/2 output: '$out'"; return 1; }
+  grep -q "2/2: no commit needed - main already has 1.0.3 (commit $(git -C "$bare" rev-parse --short=7 main) by argocd-image-updater)" \
+    "$TMP/rb-err.txt" || { echo "    edge 2/2 log line missing: $(cat "$TMP/rb-err.txt")"; return 1; }
+  [[ "$(git -C "$bare" log -1 --format=%an main)" == "argocd-image-updater" ]] || { echo "    edge: 2/2 must not commit"; return 1; }
   # The edited files must still be valid objects (strict schemas).
   git -C "$bare" show main:argocd/image-updater/app-dev.yaml > "$TMP/iu-edited.yaml"
   git -C "$bare" show main:argocd/apps/app-dev.yaml > "$TMP/app-edited.yaml"
@@ -479,7 +498,7 @@ PY
       || { echo "    edited files fail yamllint"; return 1; }
   fi
 )
-try "ci/gitops.sh: reads, ignoreTags + spec.info commits, rollback = 2 commits (ignoreTags, then tags; wrong order refused), [skip ci], bot author, edited files valid" \
+try "ci/gitops.sh: reads, ignoreTags + spec.info commits, rollback = 2 commits (ignoreTags, then tags; wrong order refused; updater-first edge case = no 2/2 commit), [skip ci], bot author, edited files valid" \
   gitops_cases
 
 # --- Live (optional) ---------------------------------------------------------------------

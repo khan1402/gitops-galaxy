@@ -570,10 +570,13 @@ def rollback() {
               --message "ci(jenkins): roll back app-dev 2/2 - image tags back ($VERSION failed)" \
               registry-tags-backend.txt registry-tags-frontend.txt
         '''
-        List out = gitWrite(tagsCmd).tokenize(' ')
+        // Output "target|commit|new|author" or "target|commit|none|author" (none =
+        // main already had the target, e.g. the Image Updater wrote it first in
+        // the text-sort edge case - docs/build-log.md).
+        List out = gitWrite(tagsCmd).tokenize('|')
         env.ROLLBACK_VERSION = out[0]
-        echo ">>> [Rollback] 2/2 main commit ${out[1]}: image tags = ${env.ROLLBACK_VERSION} " +
-             "(app-dev ran ${env.PREVIOUS_VERSION} before this build)"
+        logTagsCommit('2/2', out)
+        echo ">>> [Rollback] (app-dev ran ${env.PREVIOUS_VERSION} before this build)"
 
         if (!liveIgnored) {
             sleep(time: 60, unit: 'SECONDS')
@@ -581,9 +584,9 @@ def rollback() {
             if (now != "${env.ROLLBACK_VERSION} ${env.ROLLBACK_VERSION}") {
                 echo ">>> [Rollback] WARNING: main has the tags '${now}' instead of ${env.ROLLBACK_VERSION} " +
                      "(the Image Updater wrote them back) - writing the rollback tags again, once"
-                out = gitWrite(tagsCmd).tokenize(' ')
+                out = gitWrite(tagsCmd).tokenize('|')
                 env.ROLLBACK_VERSION = out[0]
-                echo ">>> [Rollback] 2/2 again: main commit ${out[1]}: image tags = ${env.ROLLBACK_VERSION}"
+                logTagsCommit('2/2 again', out)
             } else {
                 echo ">>> [Rollback] main still has ${env.ROLLBACK_VERSION} after 60 s - nothing written back"
             }
@@ -613,6 +616,16 @@ def rollback() {
         (env.ROLLBACK_OK == 'true' ? "rolled back to ${env.ROLLBACK_VERSION}" : 'rollback FAILED')
     error("Version ${env.VERSION} failed: ${env.FAIL_REASON}. " +
           (env.ROLLBACK_OK == 'true' ? "Automatic rollback to ${env.ROLLBACK_VERSION} succeeded." : 'Automatic rollback FAILED.'))
+}
+
+// logTagsCommit(label, [target, commit, new|none, author]): say who set the tags.
+def logTagsCommit(String label, List out) {
+    if (out[2] == 'new') {
+        echo ">>> [Rollback] ${label} main commit ${out[1]}: image tags = ${out[0]}"
+    } else {
+        echo ">>> [Rollback] ${label}: no commit needed - main already has ${out[0]} " +
+             "(commit ${out[1]} by ${out[3]})"
+    }
 }
 
 // gitWrite(script) / gitRead(script): run ci/gitops.sh in the tools container

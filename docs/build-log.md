@@ -782,6 +782,19 @@ Sources: docs/user-guide/helm.md and the hook code in
 - **Build #20** (jenkins-rollback.sh, 1.0.8 DEMO_BROKEN): full PASS incl.
   spec.info "rolled back"; both 1.0.8 tags in ONE Image Updater commit
   (104d1bd); afterwards 3 Image Updater runs with `images_updated=0`.
+- **Build #23** (jenkins-run.sh, 1.0.9): SUCCESS. Publish: gap between the
+  two parallel `crane tag` calls 49 ms; both 1.0.9 tags in ONE Image Updater
+  commit (3007f99 records the run). The end check waited for Healthy: app-dev
+  was Progressing for 40 s, then Healthy; afterwards the HPA showed
+  `ScalingActive=True ValidMetricFound` - this confirms the HPA cause of the
+  build #18 finding (no metrics for the new pods right after a rollout).
+- **Build #25** (jenkins-rollback.sh, 1.0.10 DEMO_BROKEN) - the text-sort edge
+  case seen live: 1/2 fa6a741 (1.0.10 into ignoreTags, jenkins-gitops-galaxy)
+  -> the Image Updater wrote 1.0.9 itself in 5b3bdec (argocd-image-updater)
+  -> Jenkins' 2/2 had nothing to change and made NO commit -> bb10725 records
+  "rolled back to 1.0.9". The rollback worked: app-dev Healthy on 1.0.9,
+  "ROLLBACK SUCCEEDED". The demo itself failed (missing 2/2 commit) and the
+  2/2 log line was misleading: see Problem / Fix.
 
 ### Problem / Fix
 - **Problem:** a Secret that does not exist yet (the ci token on a fresh
@@ -922,6 +935,24 @@ Sources: docs/user-guide/helm.md and the hook code in
   already built them (the poll overlapped with its start)", plus a log line
   with the timing (this build started N s after #N started, #N took M s).
   Skipping stays the result. validate.sh tests both reasons.
+- **Problem (live, build #25):** in the 1.0.9 -> 1.0.10 edge case the Image
+  Updater wrote 1.0.9 before Jenkins' 2/2, so 2/2 made no commit. Two
+  defects: (1) the pipeline still logged ">>> [Rollback] 2/2 main commit
+  5b3bdec: image tags = 1.0.9" - 5b3bdec is the Image Updater's commit, so
+  the line read as if Jenkins had made it; (2) jenkins-rollback.sh required a
+  2/2 commit, printed FAIL and stopped before the cluster, page and spec.info
+  checks.
+  **Fix:** (1) `ci/gitops.sh rollback` now prints
+  `<target>|<commit>|new|none|<author>`; when nothing changed it looks up the
+  last commit of values-dev-images.yaml on main and the Jenkinsfile logs
+  "2/2: no commit needed - main already has 1.0.9 (commit 5b3bdec by
+  argocd-image-updater)". (2) jenkins-rollback.sh never stops at the Git step:
+  it accepts exactly the documented edge case (no 2/2 commit, ONE tag commit
+  after 1/2, by argocd-image-updater, setting the previous version, broken
+  version sorts first as text), labels it "EDGE CASE", checks the pipeline log
+  line, and then runs the live ignoreTags, cluster, page and spec.info checks
+  in both cases. validate.sh tests the edge case offline (a fake updater
+  commit between 1/2 and 2/2).
 - **Problem (review, before the live run): race in the one-commit rollback.**
   The Image Updater reads ignoreTags from the LIVE ImageUpdater, which ArgoCD's
   Application "image-updater" applies up to ~35 s after the commit. In that
@@ -961,8 +992,9 @@ Sources: docs/user-guide/helm.md and the hook code in
   skipping commit" - so NO extra commit and never a version change. (The log
   still counts images_updated for that run.) One visible effect: in this edge
   case the Image Updater can write the target right after rollback commit 1/2,
-  before Jenkins' 2/2; 2/2 then changes no tags. jenkins-rollback.sh accepts
-  exactly this case and says so. Only Jenkins' own choice must sort
+  before Jenkins' 2/2; 2/2 then changes no tags and makes no commit. Seen
+  live in build #25 (1.0.10, see Live evidence). jenkins-rollback.sh accepts
+  exactly this case and labels it "EDGE CASE". Only Jenkins' own choice must sort
   numerically - it does.
 - **Forward deploy of a crashing X (before the rollback) - checked, no harm:**
   the Image Updater already wrote X. Live are the old O + X; current = first as
@@ -1047,5 +1079,8 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #14, 1.0.6 DEMO_BROKEN) → every check PASS except spec.info (timing, fixed): see "Live evidence" in Group 4
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` again (build #20, 1.0.8) → RESULT: PASS incl. spec.info "rolled back"; 1.0.8 tags in ONE updater commit
+- [x] WSL: `bash scripts/demo/jenkins-run.sh` (build #23, 1.0.9) → SUCCESS, publish gap 49 ms, ONE updater commit, end check waited 40 s Progressing → Healthy, HPA ValidMetricFound afterwards
+- [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #25, 1.0.10) → rollback worked (Healthy on 1.0.9, ROLLBACK SUCCEEDED), demo FAIL: edge case not accepted + misleading 2/2 log - fixed, see Problem / Fix
+- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` (next build, 1.0.11) → RESULT: PASS (normal case: 2/2 commit by jenkins-gitops-galaxy, all checks run)
 - [ ] Browser: ArgoCD UI app-dev → Info shows "Pipeline build" / "Pipeline result"
 - [ ] Slack: messages for SUCCESS and ROLLED_BACK arrived

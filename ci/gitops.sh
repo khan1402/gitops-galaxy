@@ -18,7 +18,11 @@
 #   bash ci/gitops.sh rollback --failed <version> --build <text> --result <text> --message <title> <tags-file>...
 #        both image tags set to the rollback target (ci/rollback-target.sh).
 #        Refuses to run unless <version> is ALREADY in ignoreTags on main.
-#        Prints "<target> <commit>".
+#        Prints "<target>|<commit>|<new|none>|<author>":
+#          new   this run committed the tags (<commit> = its commit)
+#          none  main already had the target - no commit needed; <commit> and
+#                <author> = the commit that last set the tags (e.g. the Image
+#                Updater in the text-sort edge case, docs/build-log.md)
 #
 # A rollback is TWO commits, in this order (Jenkinsfile, rollback()):
 #   1. record --ignore <version>   ignoreTags only (+ spec.info)
@@ -282,12 +286,23 @@ rollback() {
     log "ERROR: $P_FAILED is not in ignoreTags on main - commit it first (record --ignore $P_FAILED)"
     return 1
   fi
-  local commit
+  local commit before tag_commit author
   commit="$(publish)"
   # publish ran in a subshell ($(...)), so read the target from the checkout it
   # left behind (= what is on main now), not from the old FETCH_HEAD.
   P_TARGET="$(yaml_get 'd["backend"]["image"]["tag"]' < "$GITOPS_DIR/$IMAGES_FILE")"
-  echo "$P_TARGET ${commit:0:7}"
+  before="$(git -C "$GITOPS_DIR" rev-parse FETCH_HEAD)"
+  if [[ "$commit" != "$before" ]]; then
+    echo "$P_TARGET|${commit:0:7}|new|$BOT_NAME"
+    return 0
+  fi
+  # No commit: find who set the tags (the clone is shallow - fetch a little
+  # history, only for this message).
+  git -C "$GITOPS_DIR" fetch --quiet --depth 30 origin main 2>/dev/null || true
+  tag_commit="$(git -C "$GITOPS_DIR" log -1 --format=%h FETCH_HEAD -- "$IMAGES_FILE" 2>/dev/null || true)"
+  author="$(git -C "$GITOPS_DIR" log -1 --format=%an FETCH_HEAD -- "$IMAGES_FILE" 2>/dev/null || true)"
+  log "    2/2: no commit needed - main already has $P_TARGET (commit ${tag_commit:-?} by ${author:-?})"
+  echo "$P_TARGET|${tag_commit:-?}|none|${author:-?}"
 }
 
 cmd="${1:-}"; shift || true
