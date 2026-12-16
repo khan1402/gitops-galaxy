@@ -27,7 +27,7 @@ spec:
     - name: Pipeline build
       value: "#25 version 1.0.10"
     - name: Pipeline result
-      value: "FAILED: 1.0.10 - rolling back"
+      value: "FAILED: 1.0.10 - rolled back to 1.0.9"
   # Requirement: app deployed through an AppProject that limits source,
   # destinations and resource kinds (argocd/projects/gitops-galaxy.yaml).
   project: gitops-galaxy
