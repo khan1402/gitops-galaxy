@@ -105,7 +105,10 @@ info_author="$(git log -1 --format='%an' FETCH_HEAD -- argocd/apps/app-dev.yaml)
 verify "spec.info of app-dev was committed by the pipeline (author '$info_author')" test "$info_author" = "jenkins-gitops-galaxy"
 
 step "Cluster and page"
-state="$(kubectl get application app-dev -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+# Not a one-shot read: right after a rollout the HPA has no metrics for the
+# new pods yet, and ArgoCD reports it Progressing for up to 2 min
+# (docs/build-log.md, Group 4) - wait up to 60 s, like the start check.
+state="$(wait_synced_healthy app-dev)"
 verify "app-dev is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 verify "app-dev runs $version (was $before): $(deployed_versions)" \
   test "$(deployed_versions)" = "backend=$version frontend=$version"

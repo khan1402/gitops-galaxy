@@ -111,7 +111,10 @@ verify "values-dev-images.yaml on main is $before" test "$(git_image_versions)" 
 verify "$broken is in ignoreTags of the live ImageUpdater" grep -qx -- "$broken" <<<"$(ignored_versions)"
 
 step "Cluster and page"
-state="$(kubectl get application app-dev -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+# Not a one-shot read: right after a rollout the HPA has no metrics for the
+# new pods yet, and ArgoCD reports it Progressing for up to 2 min
+# (docs/build-log.md, Group 4) - wait up to 60 s, like the start check.
+state="$(wait_synced_healthy app-dev)"
 verify "app-dev is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 verify "app-dev runs $before again: $(deployed_versions)" test "$(deployed_versions)" = "backend=$before frontend=$before"
 page="$(page_versions "$APP_URL")"

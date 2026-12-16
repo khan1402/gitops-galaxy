@@ -236,12 +236,26 @@ pipeline {
                                             src="ci-build-$BUILD_NUMBER-broken"
                                           fi
                                         done
-                                        t0=$(date +%s)
-                                        for c in backend frontend; do
-                                          echo ">>> [Publish] 2/2 tag $IMAGE_REPO_PREFIX-$c:$src as $VERSION ($(date -u +%T))"
-                                          crane tag "$IMAGE_REPO_PREFIX-$c:$src" "$VERSION"
-                                        done
-                                        echo ">>> [Publish] both $VERSION tags created within $(( $(date +%s) - t0 )) s"
+                                        # Both tags IN PARALLEL (one after the other took ~2-3 s each,
+                                        # 5 s in all - an Image Updater run fell in between again).
+                                        # Each job notes when its tag exists (/proc/uptime: seconds with
+                                        # 2 decimals, in every container); the gap is the difference.
+                                        echo ">>> [Publish] 2/2 tag both images $src as $VERSION, in parallel ($(date -u +%T))"
+                                        rm -f .tagged-backend .tagged-frontend
+                                        crane tag "$IMAGE_REPO_PREFIX-backend:$src" "$VERSION" && cut -d' ' -f1 /proc/uptime > .tagged-backend &
+                                        pid_b=$!
+                                        crane tag "$IMAGE_REPO_PREFIX-frontend:$src" "$VERSION" && cut -d' ' -f1 /proc/uptime > .tagged-frontend &
+                                        pid_f=$!
+                                        ok=true
+                                        wait "$pid_b" || ok=false
+                                        wait "$pid_f" || ok=false
+                                        if [ "$ok" != true ] || [ ! -s .tagged-backend ] || [ ! -s .tagged-frontend ]; then
+                                          echo ">>> [Publish] ERROR: crane tag failed for $([ -s .tagged-backend ] || echo 'backend ')$([ -s .tagged-frontend ] || echo frontend)"
+                                          exit 1
+                                        fi
+                                        gap_ms=$(awk -v b="$(cat .tagged-backend)" -v f="$(cat .tagged-frontend)" \
+                                                   'BEGIN { d = (b - f) * 1000; if (d < 0) d = -d; printf "%d", d }')
+                                        echo ">>> [Publish] both $VERSION tags exist; gap between them: ${gap_ms} ms (10 ms steps)"
                                         : > build-info.txt
                                         for c in backend frontend; do
                                           repo="$IMAGE_REPO_PREFIX-$c"

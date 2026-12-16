@@ -30,7 +30,7 @@ verify "Image Updater Deployment is Available (waited up to 60 s)" \
   kubectl wait deployment "$DEPLOY" -n "$IU_NS" --for=condition=Available --timeout=60s
 image="$(kubectl get deployment "$DEPLOY" -n "$IU_NS" -o jsonpath='{.spec.template.spec.containers[0].image}')"
 echo "Image: $image"
-state="$(kubectl get application image-updater -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}')"
+state="$(wait_synced_healthy image-updater)"
 verify "ArgoCD Application image-updater is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 
 step "Configuration (ConfigMap $CM)"

@@ -695,12 +695,15 @@ Sources: docs/user-guide/helm.md and the hook code in
   before the scan could go live even if the scan fails.
 - **Publish in two phases** (changed after the live test, see Problem / Fix):
   1. upload both images as `ci-build-<N>` (not X.Y.Z - the Image Updater
-  ignores it); 2. `crane tag` both as X.Y.Z right after each other (only a
-  small manifest each - about 1 s for both). Docker Hub cannot tag two
-  repositories at once, and no order of the two tags closes the gap (an
-  Image Updater run reads backend, then frontend; either tag can fall
-  between). So a run CAN still see only one of them - now in about 1 s of
-  every 30 s interval instead of ~11 s. Then it writes the other one 30 s
+  ignores it); 2. `crane tag` both as X.Y.Z IN PARALLEL (two background
+  jobs, the step fails if either fails; one after the other took 2-3 s each).
+  The log shows the real gap between the two tags in ms (each job notes
+  /proc/uptime when its tag exists - 10 ms steps; `date +%N` may be missing
+  in the busybox of the crane image). Docker Hub cannot tag two repositories
+  at once, and no order of the two tags closes the gap (an Image Updater run
+  reads backend, then frontend; either tag can fall between). So a run CAN
+  still see only one of them - now only in the gap (well under 1 s) of every
+  30 s interval instead of ~11 s. Then it writes the other one 30 s
   later; the pipeline's "Image Updater" stage waits until Git has BOTH, and
   the deploy check needs both - so a split commit costs time, never a wrong
   result. jenkins-run.sh prints (information) whether both came in one commit.
@@ -773,6 +776,12 @@ Sources: docs/user-guide/helm.md and the hook code in
   (titles > 72 characters); jenkins-loop-guard.sh PASS (4 verdicts, 40 s).
 - One check failed (spec.info timing) and two side findings (split tag
   commit, wrong skip reason): see Problem / Fix.
+- **Build #18** (jenkins-run.sh, 1.0.7): SUCCESS; page and spec.info correct.
+  Two findings (Synced/Progressing right after the run; tags 5 s apart, split
+  updater commit): see Problem / Fix.
+- **Build #20** (jenkins-rollback.sh, 1.0.8 DEMO_BROKEN): full PASS incl.
+  spec.info "rolled back"; both 1.0.8 tags in ONE Image Updater commit
+  (104d1bd); afterwards 3 Image Updater runs with `images_updated=0`.
 
 ### Problem / Fix
 - **Problem:** a Secret that does not exist yet (the ci token on a fresh
@@ -867,8 +876,35 @@ Sources: docs/user-guide/helm.md and the hook code in
   backend alone (0c7fa66 "zeek14/galaxy-backend: 1.0.5 -> 1.0.6"), the
   frontend followed in 34013cc - Git briefly had mixed versions.
   **Fix:** Publish in two phases (decision above): the gap between the two
-  X.Y.Z tags goes from ~11 s to about 1 s (logged: "both X.Y.Z tags created
-  within N s").
+  X.Y.Z tags goes from ~11 s to well under 1 s.
+- **Problem (live, build #18):** with the two `crane tag` calls one after the
+  other, the log said "both 1.0.7 tags created within 5 s" (2-3 s each), and
+  the Image Updater split the commit again (54a3160 + 1673e8b).
+  **Fix:** both `crane tag` calls run in parallel; the log shows the real gap
+  ("gap between them: N ms"). Tested offline (dash, a fake crane): both
+  succeed -> gap printed; backend or frontend fails -> the step fails and
+  names the image.
+- **Problem (live, build #18):** jenkins-run.sh failed "app-dev is
+  Synced/Healthy (Synced/Progressing)" after the build; the pipeline had seen
+  Synced/Healthy at 261 s.
+  **Cause (checked in the v3.6.6 source, gitops-engine pkg/health/health_hpa.go):**
+  right after a rollout the new pods have no metrics yet (metrics-server
+  scrapes them only every few tens of seconds), so the HPA sets
+  `ScalingActive=False, reason FailedGetResourceMetric`. ArgoCD reports that
+  as **Progressing** for a grace period of 2 min
+  (`hpaMetricFailureGracePeriod`), only after that as Degraded. The
+  Application's health is the worst of its resources -> Progressing. The
+  spec.info commit itself changes no live resource (Application metadata);
+  it only made ArgoCD recompute the status at that moment. Hooks are not the
+  cause: they run only during a sync, and a spec.info change does not make
+  app-dev OutOfSync. The pipeline's own deploy check does not use the HPA's
+  health on purpose (decision "Failure detection").
+  To confirm live (optional): right after a pipeline run,
+  `kubectl get application app-dev -n argocd -o json | jq -c '.status.resources[] | select(.health.status != "Healthy") | {kind, name, health}'`
+  and `kubectl describe hpa -n app-dev` (condition ScalingActive).
+  **Fix:** jenkins-run.sh and jenkins-rollback.sh (end checks),
+  argocd-status.sh and image-updater-status.sh use `wait_synced_healthy`
+  (up to 60 s; returns at once when healthy) instead of one read.
 - **Problem (live, build #16):** a polling build with an EMPTY change log was
   skipped with "first poll of this job" - wrong: #15 before it had 5 commits.
   **Cause (checked in the source):** the git plugin's polling
@@ -1007,9 +1043,9 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [ ] WSL: `bash scripts/install-tools.sh --groovy` → groovy-run installed (offline loop guard test in validate.sh)
 - [ ] Jenkins UI → Manage Jenkins → In-process Script Approval: the two GitChangeSet signatures are listed as approved (after the restart with the new JCasC)
 - [x] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (40 s): 4 commits (2 bots, 104-character title, body-only marker), build NOT_BUILT
-- [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...)
+- [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...); Publish log "gap between them: N ms" (well under 1000), "both tags in ONE commit" (build #18: build SUCCESS, 2 findings fixed)
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #14, 1.0.6 DEMO_BROKEN) → every check PASS except spec.info (timing, fixed): see "Live evidence" in Group 4
-- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` again → RESULT: PASS incl. spec.info "rolled back"; Publish log "both X.Y.Z tags created within ~1 s"
+- [x] WSL: `bash scripts/demo/jenkins-rollback.sh` again (build #20, 1.0.8) → RESULT: PASS incl. spec.info "rolled back"; 1.0.8 tags in ONE updater commit
 - [ ] Browser: ArgoCD UI app-dev → Info shows "Pipeline build" / "Pipeline result"
 - [ ] Slack: messages for SUCCESS and ROLLED_BACK arrived

@@ -71,11 +71,13 @@ fi
 step "Every Application: sync status and health (kubectl sees all of them)"
 run kubectl get applications -n "$NS" \
   -o custom-columns='NAME:.metadata.name,PROJECT:.spec.project,SYNC:.status.sync.status,HEALTH:.status.health.status,REVISION:.status.sync.revision'
-apps_json="$(kubectl get applications -n "$NS" -o json)"
+# wait_synced_healthy: returns at once for a healthy app; an app that is
+# briefly Progressing (e.g. app-dev's HPA right after a rollout) gets 60 s.
 for app in root "${APPS[@]}"; do
-  state="$(jq -r --arg a "$app" '.items[] | select(.metadata.name == $a) | "\(.status.sync.status)/\(.status.health.status)"' <<<"$apps_json")"
+  state="$(wait_synced_healthy "$app")"
   verify "$app is Synced/Healthy (${state:-missing})" test "$state" = "Synced/Healthy"
 done
+apps_json="$(kubectl get applications -n "$NS" -o json)"
 
 step "Repository access: ArgoCD reads Gitea"
 errors="$(jq -r '.items[] | .metadata.name as $n | (.status.conditions // [])[] | select(.type | test("Error")) | "\($n): \(.type): \(.message)"' <<<"$apps_json")"
