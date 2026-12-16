@@ -69,6 +69,7 @@ spec:
         # A changed list is a spec change, so the Image Updater checks app-dev
         # again at once (no wait for the 30 s interval).
         ignoreTags:
+          - "1.0.8"
           - "1.0.6"
           - "1.0.4"
           - "1.0.3"
