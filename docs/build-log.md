@@ -795,6 +795,12 @@ Sources: docs/user-guide/helm.md and the hook code in
   "rolled back to 1.0.9". The rollback worked: app-dev Healthy on 1.0.9,
   "ROLLBACK SUCCEEDED". The demo itself failed (missing 2/2 commit) and the
   2/2 log line was misleading: see Problem / Fix.
+- **Build #27** (jenkins-run.sh --commit, polling, 1.0.11): PASS; publish gap
+  200 ms, both tags in ONE Image Updater commit; Slack "Deployed".
+- **Build #30** (jenkins-rollback.sh, 1.0.12 DEMO_BROKEN): full PASS, normal
+  case (2/2 commit by jenkins-gitops-galaxy); spec.info "FAILED: 1.0.12 -
+  rolled back to 1.0.11" visible in the ArgoCD UI; Slack "Deploy failed -
+  automatically rolled back".
 
 ### Problem / Fix
 - **Problem:** a Secret that does not exist yet (the ci token on a fresh
@@ -1039,7 +1045,7 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS
 - [x] WSL: `bash scripts/demo/argocd-drift.sh` → RESULT: PASS, 23 s (first run: 1 FAIL, fixed - see Problem / Fix)
 - [x] WSL: `bash scripts/demo/argocd-prune-last.sh --push` → RESULT: PASS (new CM 3 s, rollout 21 s, old CM pruned 22 s)
-- [ ] Browser: http://argocd.192.168.0.122.nip.io/ as developer shows only app-dev, Sync button refused
+- [x] Browser: http://argocd.192.168.0.122.nip.io/ as developer shows only app-dev, Sync button refused ("permission denied: applications, sync, gitops-galaxy/app-dev, sub: developer", 2026-12-16)
 - [x] WSL: `db-status.sh`, `db-test-job.sh`, `db-persistence.sh` → RESULT: PASS (from Group 1)
 - [x] WSL: `argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext` → no TLS prompt
 
@@ -1061,26 +1067,26 @@ Run in order. Mark each line when it has passed on the live cluster.
 
 ### Group 4
 - [x] Gitea: new token with repository Read+Write -> `JENKINS_GIT_WRITE_TOKEN` in secrets.env (Jenkins pushed 15a61e7)
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline; optional: `bash scripts/install-tools.sh --groovy` first)
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline; optional: `bash scripts/install-tools.sh --groovy` first)
 - [x] WSL: `bash scripts/install-argocd.sh` → user ci + role ci applied (helm upgrade)
 - [x] WSL: `bash scripts/create-secrets.sh` → jenkins-secrets with JENKINS_GIT_WRITE_TOKEN
 - [x] WSL: `bash scripts/create-ci-token.sh` (admin login) → Secret cicd/jenkins-argocd-token (ArgoCD saw `sub: ci` in build #4)
 - [x] WSL: commit + push (with [skip ci]) → Jenkins restarted with the new job (build #1 NOT_BUILT: first poll)
 - [x] Live bugs found: ci needs `projects, get` (build #4); a crashing version is never rolled back by the Image Updater (build #7) - both fixed, see Problem / Fix
 - [x] Recovery by hand: commit 1e8b8cf (tags 1.0.4 -> 1.0.2) → app-dev Synced/Healthy on 1.0.2, Image Updater `images_updated=0`, no bot commit (option (b) "no fight" confirmed)
-- [ ] WSL: `bash scripts/install-argocd.sh` AGAIN → role ci gets `projects, get` + get on image-updater/image-updater (helm upgrade; the ci token stays valid)
-- [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (55 cases incl. ci)
-- [ ] WSL: `bash scripts/demo/jenkins-status.sh` → RESULT: PASS (linter: "successfully validated")
+- [x] WSL: `bash scripts/install-argocd.sh` AGAIN → role ci gets `projects, get` + get on image-updater/image-updater (helm upgrade; the ci token stays valid)
+- [x] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (55 cases incl. ci)
+- [x] WSL: `bash scripts/demo/jenkins-status.sh` → RESULT: PASS (linter: "successfully validated")
 - [x] Live bug found: build #10 ran for 68faf55 ([skip ci] at the end of a ~130-character title) - fixed, see Problem / Fix
-- [ ] WSL: `bash scripts/install-tools.sh --groovy` → groovy-run installed (offline loop guard test in validate.sh)
-- [ ] Jenkins UI → Manage Jenkins → In-process Script Approval: the two GitChangeSet signatures are listed as approved (after the restart with the new JCasC)
+- [x] WSL: `bash scripts/install-tools.sh --groovy` → groovy-run installed (offline loop guard test in validate.sh)
+- [x] Script approval via JCasC: the two GitChangeSet signatures are approved after the restart with the new JCasC - proven by build #13 (the loop guard read getComment/getAuthorName with no RejectedAccessException)
 - [x] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (40 s): 4 commits (2 bots, 104-character title, body-only marker), build NOT_BUILT
-- [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...); Publish log "gap between them: N ms" (well under 1000), "both tags in ONE commit" (build #18: build SUCCESS, 2 findings fixed)
-- [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
+- [x] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...); Publish log "gap between them: N ms" (well under 1000), "both tags in ONE commit" (build #18: build SUCCESS, 2 findings fixed; build #23: 1.0.9, gap 49 ms, ONE commit, end check passed after waiting for Healthy)
+- [x] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS (build #27, 1.0.11, gap 200 ms, ONE commit, 2026-12-16)
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #14, 1.0.6 DEMO_BROKEN) → every check PASS except spec.info (timing, fixed): see "Live evidence" in Group 4
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` again (build #20, 1.0.8) → RESULT: PASS incl. spec.info "rolled back"; 1.0.8 tags in ONE updater commit
 - [x] WSL: `bash scripts/demo/jenkins-run.sh` (build #23, 1.0.9) → SUCCESS, publish gap 49 ms, ONE updater commit, end check waited 40 s Progressing → Healthy, HPA ValidMetricFound afterwards
 - [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #25, 1.0.10) → rollback worked (Healthy on 1.0.9, ROLLBACK SUCCEEDED), demo FAIL: edge case not accepted + misleading 2/2 log - fixed, see Problem / Fix
-- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` (next build, 1.0.11) → RESULT: PASS (normal case: 2/2 commit by jenkins-gitops-galaxy, all checks run)
-- [ ] Browser: ArgoCD UI app-dev → Info shows "Pipeline build" / "Pipeline result"
-- [ ] Slack: messages for SUCCESS and ROLLED_BACK arrived
+- [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #30, 1.0.12 → 1.0.11) → RESULT: PASS, normal case (2/2 commit by jenkins-gitops-galaxy, all checks run)
+- [x] Browser: ArgoCD UI app-dev → Info shows "Pipeline build: #30 version 1.0.12" / "Pipeline result: FAILED: 1.0.12 - rolled back to 1.0.11" (2026-12-16)
+- [x] Slack: "Deployed" (1.0.11, build #27) and "Deploy failed - automatically rolled back" (1.0.12 -> 1.0.11, build #30) arrived (2026-12-16)
