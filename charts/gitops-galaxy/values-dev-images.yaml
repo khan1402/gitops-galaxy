@@ -13,7 +13,7 @@
 backend:
   image:
     repository: zeek14/galaxy-backend
-    tag: "1.0.2"
+    tag: "1.0.5"
 frontend:
   image:
     repository: zeek14/galaxy-frontend
