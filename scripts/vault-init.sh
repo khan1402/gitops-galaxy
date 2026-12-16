@@ -35,13 +35,21 @@
 #        database                        - the CloudNativePG namespace (step 5c)
 #   7. First data: the database login of each environment at
 #      secret/gitops-galaxy/<env>/database (username, password, dbname, host,
-#      port). If it is already in Vault it is kept. Otherwise the password is
-#      IMPORTED from the existing Kubernetes Secret (dev: database/galaxy-db-app,
-#      made by the operator; staging/prod: database/galaxy-db-app-<env>, made by
-#      scripts/create-secrets.sh), so nothing changes for PostgreSQL. Only if
-#      no Secret exists, a new random password is generated. Values travel
+#      port). If it is already in Vault it is kept. Otherwise the password
+#      PostgreSQL already uses is IMPORTED from the first Kubernetes Secret
+#      found, so nothing changes for PostgreSQL:
+#        database/galaxy-db-role-app-<env>  made by ESO from Vault (exists if
+#                                           Vault was rebuilt but the cluster
+#                                           was not)
+#        database/galaxy-db-app             dev, before step 5c (made by the
+#                                           operator)
+#        database/galaxy-db-app-<env>       staging/prod, before step 5c (made
+#                                           by the old create-secrets.sh)
+#      Fresh install (no Secret at all): a new random password. Values travel
 #      Kubernetes Secret -> pipe -> "vault kv put ... password=-" (stdin):
 #      never on a command line, never printed.
+#   8. Ask the External Secrets Operator to read Vault now (eso_refresh in
+#      scripts/vault-lib.sh): the ESO Secrets appear within seconds.
 #
 # The root token is used only by these scripts and the demos, read from the
 # file. Needs: kubectl, curl, jq, openssl, vault CLI (scripts/install-tools.sh).
@@ -68,7 +76,7 @@ echo "==> Connecting (kubectl port-forward -> $VAULT_ADDR)"
 vault_connect
 
 # --- 1. Initialize -----------------------------------------------------------------
-echo "==> 1/7 Initialize"
+echo "==> 1/8 Initialize"
 if [[ "$(vault_seal_status | jq -r '.initialized')" == "true" ]]; then
   [[ -f "$VAULT_INIT_FILE" ]] || {
     echo "ERROR: Vault is initialized, but $VAULT_INIT_FILE is missing."
@@ -98,13 +106,13 @@ else
 fi
 
 # --- 2. Unseal -----------------------------------------------------------------------
-echo "==> 2/7 Unseal"
+echo "==> 2/8 Unseal"
 vault_unseal
 vault_wait_active
 vault_use_root_token
 
 # --- 3. KV version 2 at secret/ ---------------------------------------------------------
-echo "==> 3/7 Secrets engine kv-v2 at secret/"
+echo "==> 3/8 Secrets engine kv-v2 at secret/"
 engines="$(vault secrets list -format=json)"
 if jq -e 'has("secret/")' <<<"$engines" >/dev/null; then
   [[ "$(jq -r '."secret/".options.version' <<<"$engines")" == "2" ]] \
@@ -116,7 +124,7 @@ else
 fi
 
 # --- 4. Kubernetes auth -------------------------------------------------------------------
-echo "==> 4/7 Auth method kubernetes"
+echo "==> 4/8 Auth method kubernetes"
 if vault auth list -format=json | jq -e 'has("kubernetes/")' >/dev/null; then
   echo "    already enabled - kept"
 else
@@ -133,7 +141,7 @@ vault write auth/kubernetes/config "${k8s_config[@]}" >/dev/null
 echo "    config: kubernetes_host=https://kubernetes.default.svc:443 (Vault's own ServiceAccount does the TokenReview)"
 
 # --- 5. Policies from Git -------------------------------------------------------------------
-echo "==> 5/7 Policies from $POLICY_DIR/"
+echo "==> 5/8 Policies from $POLICY_DIR/"
 policies=()
 for file in "$POLICY_DIR"/*.hcl; do
   name="$(basename "$file" .hcl)"
@@ -143,7 +151,7 @@ for file in "$POLICY_DIR"/*.hcl; do
 done
 
 # --- 6. Kubernetes auth roles ------------------------------------------------------------------
-echo "==> 6/7 Kubernetes auth roles (one per policy)"
+echo "==> 6/8 Kubernetes auth roles (one per policy)"
 for name in "${policies[@]}"; do
   vault write "auth/kubernetes/role/$name" \
     bound_service_account_names="$ROLE_SERVICE_ACCOUNT" \
@@ -156,26 +164,38 @@ for name in "${policies[@]}"; do
 done
 
 # --- 7. First data: database logins -------------------------------------------------------------
-echo "==> 7/7 Database logins at secret/gitops-galaxy/<env>/database"
+echo "==> 7/8 Database logins at secret/gitops-galaxy/<env>/database"
 for env in "${ENVIRONMENTS[@]}"; do
   path="gitops-galaxy/$env/database"
   if vault kv get -mount=secret "$path" >/dev/null 2>&1; then
     echo "    $env: already in Vault - kept (value unchanged)"
     continue
   fi
-  if [[ "$env" == "dev" ]]; then k8s_secret=galaxy-db-app; else k8s_secret="galaxy-db-app-$env"; fi
-  password="$(kubectl get secret "$k8s_secret" -n database -o jsonpath='{.data.password}' 2>/dev/null | base64 -d || true)"
+  # Candidates, newest name first (see the header, step 7).
+  candidates=("galaxy-db-role-app-$env")
+  if [[ "$env" == "dev" ]]; then candidates+=(galaxy-db-app); else candidates+=("galaxy-db-app-$env"); fi
+  password=""
+  for k8s_secret in "${candidates[@]}"; do
+    password="$(kubectl get secret "$k8s_secret" -n database -o jsonpath='{.data.password}' 2>/dev/null | base64 -d || true)"
+    [[ -n "$password" ]] && break
+  done
   if [[ -n "$password" ]]; then
     source_text="imported from the Secret database/$k8s_secret (PostgreSQL keeps its password)"
   else
     password="$(openssl rand -hex 24)"
-    source_text="new random password (no Secret database/$k8s_secret found)"
+    source_text="new random password (none of these Secrets found: ${candidates[*]})"
   fi
   printf '%s' "$password" | vault kv put -mount=secret "$path" \
     username="app_$env" dbname="app_$env" host="$DB_HOST" port="$DB_PORT" password=- >/dev/null
   unset password
   echo "    $env: written - $source_text"
 done
+
+# --- 8. ESO: read Vault now ----------------------------------------------------------------------
+# On a fresh install the SecretStores already tried (and failed) before
+# Vault was configured; this makes them try again at once.
+echo "==> 8/8 External Secrets Operator: read Vault now"
+eso_refresh
 
 cat <<EOF
 

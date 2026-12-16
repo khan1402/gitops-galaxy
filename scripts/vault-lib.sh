@@ -3,7 +3,8 @@
 #   . "$ROOT/scripts/vault-lib.sh"
 #
 # Used on the WSL laptop by scripts/vault-init.sh, scripts/vault-unseal.sh and
-# scripts/demo/vault-status.sh. Needs kubectl (connected to the cluster), curl,
+# scripts/demo/vault-status.sh (eso_refresh: only by vault-init.sh and
+# vault-unseal.sh). Needs kubectl (connected to the cluster), curl,
 # jq and the vault CLI (scripts/install-tools.sh). The caller sets ROOT (the
 # repository folder) before sourcing.
 #
@@ -104,4 +105,37 @@ vault_use_root_token() {
   fi
   VAULT_TOKEN="$(jq -r '.root_token' "$VAULT_INIT_FILE")"
   export VAULT_TOKEN
+}
+
+# eso_refresh: make the External Secrets Operator read Vault again NOW.
+# Why: while Vault is sealed or not configured yet, every ESO attempt fails,
+# and the Kubernetes controller retries with a growing pause (up to about
+# 16 min). ESO also skips an ExternalSecret while its SecretStore is not
+# Ready (the "flood gate", on by default in v2.15.0). Changing an annotation
+# is a new event: the controller handles it at once, and a success resets
+# the pause. Order: SecretStores first, wait until Ready (max 30 s), then the
+# ExternalSecrets. Only metadata is changed - no secret value is read here.
+# Never fails the calling script: problems are printed as WARN lines.
+eso_refresh() {
+  local stamp namespaces ns
+  stamp="$(date +%s)"
+  namespaces="$(kubectl get secretstores -A -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' 2>/dev/null | sort -u || true)"
+  if [[ -z "$namespaces" ]]; then
+    echo "    no SecretStores in the cluster yet - nothing to refresh"
+    return 0
+  fi
+  for ns in $namespaces; do
+    kubectl annotate secretstores --all -n "$ns" "force-sync=$stamp" --overwrite >/dev/null \
+      || { echo "    WARN: could not annotate the SecretStores in $ns"; continue; }
+    if kubectl wait secretstores --all -n "$ns" --for=condition=Ready --timeout=30s >/dev/null 2>&1; then
+      echo "    $ns: SecretStore(s) Ready"
+    else
+      echo "    WARN: $ns: SecretStore(s) not Ready after 30 s - see: kubectl describe secretstores -n $ns"
+    fi
+    if kubectl annotate externalsecrets --all -n "$ns" "force-sync=$stamp" --overwrite >/dev/null 2>&1; then
+      echo "    $ns: ExternalSecrets asked to sync now"
+    else
+      echo "    WARN: could not annotate the ExternalSecrets in $ns"
+    fi
+  done
 }

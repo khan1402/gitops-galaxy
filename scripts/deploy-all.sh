@@ -19,7 +19,14 @@
 #   5. Root Application (kubectl)     - from here on ArgoCD deploys everything
 #      from Git, wave by wave: cluster-base, cnpg-operator + vault +
 #      external-secrets, database + app-dev, jenkins + image-updater (last)
-#   6. Wait until every Application is Synced and Healthy
+#   6. Wait for the Applications up to vault + external-secrets
+#   7. Vault                          - scripts/vault-init.sh: initialize,
+#      unseal, configure, write the database passwords. It must run HERE:
+#      the Application "database" (next wave) gets its role passwords from
+#      Vault through ESO, and its Cluster is applied only after those
+#      Secrets exist. If the first sync of "database" already gave up while
+#      Vault was not ready, one new sync is requested.
+#   8. Wait for the rest (database, app-dev, jenkins, image-updater, root)
 # Afterwards (once, needs an admin login to ArgoCD): scripts/create-ci-token.sh
 # - the token of the ArgoCD user "ci" for the Jenkins pipeline. ArgoCD makes
 # it, so it can only exist after ArgoCD runs; Jenkins starts without it.
@@ -27,38 +34,40 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
-APPS=(cluster-base cnpg-operator vault external-secrets database app-dev jenkins image-updater)   # in sync-wave order
-TIMEOUT=900                                                    # seconds for step 6
+APPS_BEFORE_VAULT=(cluster-base cnpg-operator vault external-secrets)   # in sync-wave order
+APPS_AFTER_VAULT=(database app-dev jenkins image-updater root)          # root is Healthy only when all children are
+TIMEOUT=900                                                             # seconds for steps 6-8 together
 
-for tool in kubectl helm argocd; do
+for tool in kubectl helm argocd curl jq openssl vault; do
   command -v "$tool" >/dev/null || { echo "ERROR: '$tool' not found - run scripts/install-tools.sh"; exit 1; }
 done
 kubectl version --request-timeout=5s >/dev/null || { echo "ERROR: kubectl cannot reach the cluster"; exit 1; }
 
-echo "==> 1/6 Namespaces, ResourceQuotas, LimitRanges"
+echo "==> 1/8 Namespaces, ResourceQuotas, LimitRanges"
 kubectl apply -f manifests/namespaces/
 
-echo "==> 2/6 ArgoCD"
+echo "==> 2/8 ArgoCD"
 bash scripts/install-argocd.sh
 
-echo "==> 3/6 Secrets (from security/secrets/secrets.env)"
+echo "==> 3/8 Secrets (from security/secrets/secrets.env)"
 bash scripts/create-secrets.sh
 
-echo "==> 4/6 AppProjects"
+echo "==> 4/8 AppProjects"
 kubectl apply -f argocd/projects/
 
-echo "==> 5/6 Root Application (app-of-apps)"
+echo "==> 5/8 Root Application (app-of-apps)"
 kubectl apply -f argocd/root-app.yaml
 
-echo "==> 6/6 Waiting for the Applications (max $((TIMEOUT / 60)) min)"
+# wait_app <name>: until the Application is Synced/Healthy, or stop the script after TIMEOUT.
 start=$SECONDS
-for app in "${APPS[@]}" root; do   # root is Healthy only when all children are
+wait_app() {
+  local app="$1" state
   while :; do
     state="$(kubectl get application "$app" -n argocd \
                -o jsonpath='{.status.sync.status}/{.status.health.status}' 2>/dev/null || true)"
     if [[ "$state" == "Synced/Healthy" ]]; then
       printf '    %-17s Synced/Healthy  (%d s)\n' "$app" $((SECONDS - start))
-      break
+      return 0
     fi
     if (( SECONDS - start > TIMEOUT )); then
       echo "ERROR: $app is '${state:-not created yet}' after $TIMEOUT s. Look at:"
@@ -68,7 +77,25 @@ for app in "${APPS[@]}" root; do   # root is Healthy only when all children are
     fi
     sleep 5
   done
-done
+}
+
+echo "==> 6/8 Waiting for the Applications up to Vault and ESO (max $((TIMEOUT / 60)) min in total)"
+for app in "${APPS_BEFORE_VAULT[@]}"; do wait_app "$app"; done
+
+echo "==> 7/8 Vault: initialize/unseal/configure, database passwords (scripts/vault-init.sh)"
+bash scripts/vault-init.sh
+# ArgoCD does not retry an automated sync that failed for the same Git
+# revision. If "database" failed while Vault was not ready, request one new
+# sync (the same "operation" field the argocd CLI sets).
+phase="$(kubectl get application database -n argocd -o jsonpath='{.status.operationState.phase}' 2>/dev/null || true)"
+if [[ "$phase" == "Failed" || "$phase" == "Error" ]]; then
+  echo "    Application database: last sync $phase (Vault was not ready yet) - requesting a new sync"
+  kubectl patch application database -n argocd --type merge \
+    -p '{"operation":{"initiatedBy":{"username":"deploy-all.sh"},"sync":{}}}' >/dev/null
+fi
+
+echo "==> 8/8 Waiting for the remaining Applications"
+for app in "${APPS_AFTER_VAULT[@]}"; do wait_app "$app"; done
 
 cat <<'EOF'
 
@@ -76,8 +103,8 @@ Everything is deployed and managed by ArgoCD.
   ArgoCD UI : http://argocd.192.168.0.122.nip.io/
   Jenkins   : http://jenkins.192.168.0.122.nip.io/
   App (dev) : http://app-dev.192.168.0.122.nip.io/
-Next (once): Vault - initialize, unseal, configure, load the first secrets
-  bash scripts/vault-init.sh          (after every VM boot: bash scripts/vault-unseal.sh)
+Vault is initialized. Keep a second copy of security/secrets/vault-init.json.
+After every VM boot: bash scripts/vault-unseal.sh
 Next (once): the ArgoCD token for Jenkins
   argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username admin
   bash scripts/create-ci-token.sh

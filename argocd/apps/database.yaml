@@ -6,10 +6,22 @@
 #      in database/cluster-values.yaml (Cluster galaxy-db, 1 instance, 2Gi,
 #      one database per environment)
 #   2. this repo: "$values" for that values file AND the folder database/,
-#      but only two files from it: test-job.yaml - the Job galaxy-db-test, a
-#      PostSync hook that connects to PostgreSQL after every sync and must
-#      print PASS - and eso-vault-serviceaccount.yaml, the identity this
-#      namespace uses to log in to Vault (Group 5).
+#      but only three files from it:
+#        test-job.yaml                  the Job galaxy-db-test, a PostSync hook
+#                                       that connects to PostgreSQL after every
+#                                       sync and must print PASS
+#        eso-vault-serviceaccount.yaml  the identity this namespace uses to
+#                                       log in to Vault (Group 5)
+#        vault-secrets.yaml             SecretStore + ExternalSecrets: the role
+#                                       passwords from Vault (Group 5)
+# The ESO objects ship with THIS Application, not a separate one, because the
+# Cluster needs their Secrets: inside one Application sync waves can order
+# them (ServiceAccount + SecretStore -2, ExternalSecrets -1, Cluster 0), and
+# the Cluster is only applied once the ExternalSecrets are Healthy (= Secret
+# written). With two Applications that order would rest on the root's waves.
+# While Vault is sealed the ExternalSecrets are Degraded, so this
+# Application is Degraded too (PostgreSQL keeps running) until
+# scripts/vault-unseal.sh has run.
 # The chart's own "helm test" Job is ignored by ArgoCD (Helm test hooks have
 # no sync phase), hence the separate test Job.
 apiVersion: argoproj.io/v1alpha1
@@ -37,7 +49,7 @@ spec:
       path: database
       directory:
         # the *-values.yaml files are not Kubernetes objects
-        include: "{test-job.yaml,eso-vault-serviceaccount.yaml}"
+        include: "{test-job.yaml,eso-vault-serviceaccount.yaml,vault-secrets.yaml}"
   destination:
     server: https://kubernetes.default.svc
     namespace: database

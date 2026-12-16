@@ -6,8 +6,9 @@
 #   2. on demand, from the WSL laptop: bash scripts/demo/db-test-job.sh
 #
 # What it does, printing each step:
-#   1. connect   - wait until PostgreSQL answers, then log in with the
-#                  credentials Secret the operator generated (galaxy-db-app)
+#   1. connect   - wait until PostgreSQL answers, then log in as app_dev with
+#                  the Secret galaxy-db-role-app-dev (made by the External
+#                  Secrets Operator from Vault, database/vault-secrets.yaml)
 #   2. create    - create the table job_test (if it does not exist yet)
 #   3. insert    - insert one row with a unique text
 #   4. read back - select that row and compare the text
@@ -56,19 +57,19 @@ spec:
           image: ghcr.io/cloudnative-pg/postgresql:18.7-202612070809-minimal-trixie
           imagePullPolicy: IfNotPresent
           # psql and pg_isready read the connection from these standard
-          # PG* variables. All values come from the Secret "galaxy-db-app",
-          # which the operator created for the app_dev database.
+          # PG* variables. All values come from the Secret
+          # "galaxy-db-role-app-dev" (Vault -> ESO), the app_dev login.
           env:
             - name: PGHOST
-              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: host } }
+              valueFrom: { secretKeyRef: { name: galaxy-db-role-app-dev, key: host } }
             - name: PGPORT
-              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: port } }
+              valueFrom: { secretKeyRef: { name: galaxy-db-role-app-dev, key: port } }
             - name: PGDATABASE
-              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: dbname } }
+              valueFrom: { secretKeyRef: { name: galaxy-db-role-app-dev, key: dbname } }
             - name: PGUSER
-              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: username } }
+              valueFrom: { secretKeyRef: { name: galaxy-db-role-app-dev, key: username } }
             - name: PGPASSWORD
-              valueFrom: { secretKeyRef: { name: galaxy-db-app, key: password } }
+              valueFrom: { secretKeyRef: { name: galaxy-db-role-app-dev, key: password } }
             - name: PGSSLMODE
               value: require        # encrypted connection (CNPG serves TLS by default)
             - name: HOME

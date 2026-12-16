@@ -10,7 +10,8 @@
 #   1. YAML style (yamllint) and shell scripts (bash -n, shellcheck)
 #   2. App chart: helm lint --strict + kubeconform for every values file
 #   3. Plain manifests, AppProjects, Applications: kubeconform -strict, with the
-#      CRD schemas of ArgoCD from the datreeio CRDs-catalog
+#      CRD schemas of ArgoCD from the datreeio CRDs-catalog (database/vault-secrets.yaml:
+#      in section 4, with the schemas of the pinned ESO chart's CRDs)
 #   4. Third-party charts with this project's values (argo-cd, cloudnative-pg,
 #      cluster, argocd-image-updater, vault, external-secrets): render +
 #      kubeconform; the pinned chart versions match the Applications; the
@@ -27,6 +28,11 @@
 #   8. Vault: policy files formatted (vault policy fmt); vault-init.sh,
 #      vault-status.sh and vault-unseal.sh against a local throw-away Vault
 #      server (the pinned CLI binary, 127.0.0.1 only) with a fake kubectl
+#   9. Database secrets (Group 5): the Cluster render, database/vault-secrets.yaml,
+#      vault-init.sh and the Vault policy agree (roles, Secrets, store, sync
+#      waves); pg_hba first-match simulation with the operator's own template
+#      (downloaded at the deployed operator version); self-tests that both
+#      checks fail on known-bad changes
 # Needs network access to download schemas and the pinned charts (read only).
 # Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform;
 # vault; groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
@@ -137,7 +143,9 @@ try "kubeconform argocd-image-updater $IMAGE_UPDATER_CHART_VERSION (CRD skipped)
 # schema here. Unknown fields are rejected (strict), so a typo fails.
 mkdir -p "$TMP/schemas"
 python3 -c 'import yaml' 2>/dev/null || { echo "ERROR: python3 with PyYAML is needed"; exit 1; }
-python3 - "$TMP/image-updater.yaml" "$TMP/schemas" <<'PY'
+# crd_schemas <render> <dir>: every CRD in the render -> <dir>/<kind>_<version>.json
+crd_schemas() {
+  python3 - "$1" "$2" <<'PY'
 import json, sys, yaml
 def strict(node):
     if isinstance(node, dict):
@@ -159,6 +167,8 @@ for d in yaml.safe_load_all(open(sys.argv[1])):
             strict(schema)
             json.dump(schema, open(f"{sys.argv[2]}/{kind}_{v['name']}.json", "w"))
 PY
+}
+crd_schemas "$TMP/image-updater.yaml" "$TMP/schemas"
 try "kubeconform ImageUpdater app-dev (schema from the chart's CRD, strict)" \
   kconform -schema-location "$TMP/schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
     argocd/image-updater/app-dev.yaml
@@ -172,6 +182,12 @@ helm template external-secrets external-secrets --repo https://charts.external-s
   --version "$ESO_CHART_VERSION" -n external-secrets -f external-secrets/values.yaml > "$TMP/eso.yaml"
 try "kubeconform external-secrets $ESO_CHART_VERSION (CRDs skipped)" \
   kconform -skip CustomResourceDefinition "$TMP/eso.yaml"
+# The SecretStore/ExternalSecrets of the database (step 5c) against the CRDs
+# of the pinned ESO chart itself (strict: a misspelt field fails).
+mkdir -p "$TMP/eso-schemas"
+crd_schemas "$TMP/eso.yaml" "$TMP/eso-schemas"
+try "kubeconform database/vault-secrets.yaml (SecretStore + ExternalSecrets, schemas from the ESO $ESO_CHART_VERSION CRDs, strict)" \
+  kconform -schema-location "$TMP/eso-schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" database/vault-secrets.yaml
 # pinned_in <file> <version>: the Application pins exactly the version checked here.
 pinned_in() { grep -qE "^\s+targetRevision: $2\s*$" "$1"; }
 pinned_all() {
@@ -276,7 +292,8 @@ PY
 if python3 -c 'import yaml' 2>/dev/null; then
   try "gitops-galaxy <- app-dev chart render" fence argocd/projects/gitops-galaxy.yaml app-dev "$TMP/app-dev.yaml"
   try "platform <- cnpg-operator chart render" fence argocd/projects/platform.yaml database "$TMP/cnpg-operator.yaml"
-  try "platform <- cluster chart render + test Job" fence argocd/projects/platform.yaml database "$TMP/cnpg-cluster.yaml"
+  try "platform <- cluster chart render + test Job + SA + vault-secrets.yaml" \
+    fence argocd/projects/platform.yaml database "$TMP/cnpg-cluster.yaml" database/vault-secrets.yaml
   try "cluster-base <- manifests/{namespaces,storage,ingress} (all set a namespace)" \
     fence argocd/projects/cluster-base.yaml - manifests/namespaces/*.yaml manifests/storage/*.yaml manifests/ingress/*.yaml
   try "cicd <- manifests/cicd" fence argocd/projects/cicd.yaml cicd manifests/cicd/*.yaml
@@ -582,7 +599,7 @@ try "ci/gitops.sh: reads, ignoreTags + spec.info commits, rollback = 2 commits (
 # --- Live (optional) ---------------------------------------------------------------------
 if [[ "${1:-}" == "--live" ]]; then
   section "Live, read-only (kubectl/argocd connected to the cluster)"
-  for demo in argocd-status.sh argocd-rbac.sh db-status.sh image-updater-status.sh jenkins-status.sh; do
+  for demo in argocd-status.sh argocd-rbac.sh db-status.sh db-secrets.sh image-updater-status.sh jenkins-status.sh; do
     try "scripts/demo/$demo" bash "scripts/demo/$demo"
   done
 fi
@@ -603,7 +620,8 @@ policies_formatted() {
 # against a real Vault server (the pinned CLI binary in server mode, Raft
 # storage in $TMP, 127.0.0.1 only) and a fake kubectl that answers like the
 # cluster. Proves: init + unseal + kv-v2 + auth + policies + roles + import
-# of existing passwords; a second run changes nothing; the demo passes
+# of existing passwords (the ESO Secret before the old names); the ESO
+# refresh after init and unseal; a second run changes nothing; the demo passes
 # (except the real Kubernetes login, which needs the cluster); no secret
 # value is ever printed; sealed -> FAIL with the hint, vault-unseal.sh fixes
 # it; the two init-file guards stop with a clear error.
@@ -630,9 +648,18 @@ case "$*" in
   "get pod vault-0 -n vault") exit 0 ;;
   port-forward*) exec sleep 600 ;;              # Vault already listens on the port
   wait\ pod*) exit 0 ;;
+  # Import order of vault-init.sh step 7: the ESO Secret first, then the old names.
+  "get secret galaxy-db-role-app-dev -n database"*) exit 1 ;;                # dev: only the old operator Secret
   "get secret galaxy-db-app -n database -o jsonpath={.data.password}") printf 'dev-secret-123' | base64 ;;
-  "get secret galaxy-db-app-staging -n database -o jsonpath={.data.password}") printf 'staging-secret-456' | base64 ;;
-  "get secret galaxy-db-app-prod -n database"*) exit 1 ;;   # missing -> random password
+  "get secret galaxy-db-role-app-staging -n database -o jsonpath={.data.password}") printf 'staging-secret-456' | base64 ;;
+  "get secret galaxy-db-app-staging -n database -o jsonpath={.data.password}") printf 'legacy-wrong-789' | base64 ;;
+  "get secret galaxy-db-role-app-prod -n database"*) exit 1 ;;               # prod: nothing -> random password
+  "get secret galaxy-db-app-prod -n database"*) exit 1 ;;
+  # eso_refresh (vault-lib.sh): one namespace with a SecretStore
+  "get secretstores -A -o jsonpath="*) echo database ;;
+  "annotate secretstores --all -n database force-sync="*" --overwrite") exit 0 ;;
+  "wait secretstores --all -n database --for=condition=Ready --timeout=30s") exit 0 ;;
+  "annotate externalsecrets --all -n database force-sync="*" --overwrite") exit 0 ;;
   "get application vault -n argocd"*) printf 'Synced/Healthy' ;;
   "get pods,pvc -n vault") echo "pod/vault-0 Running" ;;
   "get pvc data-vault-0 -n vault"*) printf 'Bound 1Gi' ;;
@@ -668,6 +695,9 @@ EOF
     VAULT_TOKEN="$(jq -r .root_token "$d/vault-init.json")"; export VAULT_TOKEN
     [[ "$(vault kv get -field=password -mount=secret gitops-galaxy/dev/database)" == "dev-secret-123" ]] \
       || fail "dev password not imported exactly (no newline, same value)"
+    [[ "$(vault kv get -field=password -mount=secret gitops-galaxy/staging/database)" == "staging-secret-456" ]] \
+      || fail "staging: the ESO Secret galaxy-db-role-app-staging must win over the old galaxy-db-app-staging"
+    grep -q 'database: ExternalSecrets asked to sync now' "$d/init1.log" || fail "vault-init.sh did not refresh ESO"
     [[ "$(vault kv get -field=password -mount=secret gitops-galaxy/prod/database | wc -c)" -eq 48 ]] \
       || fail "prod password not generated (48 hex characters)"
     unset VAULT_TOKEN VAULT_ADDR
@@ -676,13 +706,14 @@ EOF
     [[ "$fails" -eq 1 ]] && grep -q '^FAIL  ServiceAccount database/eso-vault exists' "$d/status.log" \
       || { grep '^FAIL' "$d/status.log"; fail "vault-status.sh: expected only the cluster-only login check to fail"; }
     [[ "$(grep -c '^PASS' "$d/status.log")" -ge 29 ]] || fail "vault-status.sh: too few PASS lines"
-    grep -qE 'dev-secret-123|staging-secret-456|"root_token"|hvs\.' "$d"/*.log \
+    grep -qE 'dev-secret-123|staging-secret-456|legacy-wrong-789|"root_token"|hvs\.' "$d"/*.log \
       && fail "a secret value or token was printed"
     VAULT_ADDR="http://127.0.0.1:$port" VAULT_TOKEN="$(jq -r .root_token "$d/vault-init.json")" vault operator seal >/dev/null
     grep -q 'Vault is sealed: run  bash scripts/vault-unseal.sh' <<<"$(bash scripts/demo/vault-status.sh 2>&1)" \
       || fail "vault-status.sh does not report a sealed Vault"
     bash scripts/vault-unseal.sh > "$d/unseal.log" 2>&1 && grep -q 'sealed=false' "$d/unseal.log" \
       || fail "vault-unseal.sh did not unseal"
+    grep -q 'database: SecretStore(s) Ready' "$d/unseal.log" || fail "vault-unseal.sh did not refresh ESO"
     grep -q 'already unsealed' <<<"$(bash scripts/vault-unseal.sh 2>&1)" || fail "vault-unseal.sh second run"
     mv "$d/vault-init.json" "$d/hold.json"
     grep -q 'is missing' <<<"$(bash scripts/vault-init.sh 2>&1)" || fail "guard: initialized Vault without the init file"
@@ -706,6 +737,234 @@ if command -v vault >/dev/null; then
   try "vault-init.sh / vault-status.sh / vault-unseal.sh against a local Vault (init, re-run, import, no values printed, sealed + unseal, guards)" vault_scripts_e2e
 else
   skip "Vault checks: vault CLI not installed (bash scripts/install-tools.sh)"
+fi
+
+# --- 9. Database secrets, roles, pg_hba (Group 5, step 5c) ---------------------------------
+section "9. Database: passwords from Vault (ESO), managed roles, pg_hba"
+# db_secrets_consistent <cluster-render> <vault-secrets.yaml>: the names and
+# settings that must match across the files, as the operator, ESO and Vault
+# will use them:
+#   - Cluster: initdb owner app_dev with secret galaxy-db-role-app-dev; the
+#     managed roles app_dev/app_staging/app_prod: ensure present, login, no
+#     superuser/createdb/createrole, passwordSecret galaxy-db-role-app-<env>
+#   - every passwordSecret is the target of an ExternalSecret that reads
+#     gitops-galaxy/<env>/database through the SecretStore "vault", with
+#     creationPolicy Owner, deletionPolicy Retain, refreshInterval 1m, a
+#     template (type basic-auth, label cnpg.io/reload "true")
+#   - SecretStore: the Vault Service of the rendered vault chart, kv v2 at
+#     secret/, Kubernetes auth role "database", ServiceAccount eso-vault,
+#     audience = ROLE_AUDIENCE of vault-init.sh
+#   - the Vault policy "database" allows each path that is read
+#   - sync waves: ServiceAccount + SecretStore -2, ExternalSecrets -1, chart 0
+#   - the test Job reads only galaxy-db-role-app-dev
+db_secrets_consistent() {
+  python3 - "$1" "$2" "$TMP/vault.yaml" <<'PY'
+import re, sys, yaml
+from urllib.parse import urlparse
+cluster_render, secrets_file, vault_render = sys.argv[1:4]
+errors = []
+def err(msg): errors.append(msg)
+docs = [d for d in yaml.safe_load_all(open(cluster_render)) if d]
+cl = next(d for d in docs if d["kind"] == "Cluster")["spec"]
+envs = ["dev", "staging", "prod"]
+init = cl["bootstrap"]["initdb"]
+if (init.get("database"), init.get("owner"), (init.get("secret") or {}).get("name")) != ("app_dev", "app_dev", "galaxy-db-role-app-dev"):
+    err(f"initdb: want database/owner app_dev + secret galaxy-db-role-app-dev, got {init}")
+roles = {r["name"]: r for r in (cl.get("managed") or {}).get("roles") or []}
+if sorted(roles) != sorted(f"app_{e}" for e in envs):
+    err(f"managed roles: {sorted(roles)}")
+want_secret = {}
+for e in envs:
+    r = roles.get(f"app_{e}", {})
+    attrs = {k: r.get(k) for k in ("ensure", "login", "superuser", "createdb", "createrole")}
+    if attrs != {"ensure": "present", "login": True, "superuser": False, "createdb": False, "createrole": False}:
+        err(f"role app_{e}: attributes {attrs}")
+    want_secret[e] = (r.get("passwordSecret") or {}).get("name")
+    if want_secret[e] != f"galaxy-db-role-app-{e}":
+        err(f"role app_{e}: passwordSecret {want_secret[e]}")
+objs = [d for d in yaml.safe_load_all(open(secrets_file)) if d]
+stores = {o["metadata"]["name"]: o for o in objs if o["kind"] == "SecretStore"}
+ess = {o["spec"]["target"]["name"]: o for o in objs if o["kind"] == "ExternalSecret"}
+wave = lambda o: (o["metadata"].get("annotations") or {}).get("argocd.argoproj.io/sync-wave", "0")
+init_sh = open("scripts/vault-init.sh").read()
+audience = re.search(r"^ROLE_AUDIENCE=(\S+)", init_sh, re.M).group(1)
+sa_name = re.search(r"^ROLE_SERVICE_ACCOUNT=(\S+)", init_sh, re.M).group(1)
+policy = open("vault/policies/database.hcl").read()
+for e in envs:
+    es = ess.get(want_secret[e])
+    if not es:
+        err(f"no ExternalSecret writes the Secret {want_secret[e]} (role app_{e})")
+        continue
+    sp, t = es["spec"], es["spec"]["target"]
+    name = es["metadata"]["name"]
+    if sp.get("refreshInterval") != "1m": err(f"{name}: refreshInterval {sp.get('refreshInterval')}")
+    if (t.get("creationPolicy"), t.get("deletionPolicy")) != ("Owner", "Retain"):
+        err(f"{name}: creationPolicy/deletionPolicy {t.get('creationPolicy')}/{t.get('deletionPolicy')}")
+    tpl = t.get("template")
+    if not tpl:
+        err(f"{name}: no template (ESO would copy ArgoCD's tracking annotation onto the Secret)")
+    else:
+        if tpl.get("type") != "kubernetes.io/basic-auth": err(f"{name}: template type {tpl.get('type')}")
+        if (tpl.get("metadata") or {}).get("labels", {}).get("cnpg.io/reload") != "true":
+            err(f"{name}: template label cnpg.io/reload is not \"true\"")
+    ref = sp.get("secretStoreRef") or {}
+    if (ref.get("kind"), ref.get("name")) != ("SecretStore", "vault") or "vault" not in stores:
+        err(f"{name}: secretStoreRef {ref}")
+    keys = {d["secretKey"]: d["remoteRef"] for d in sp.get("data") or []}
+    if sorted(keys) != sorted(["username", "password", "dbname", "host", "port"]):
+        err(f"{name}: keys {sorted(keys)}")
+    for k, rr in keys.items():
+        if rr.get("key") != f"gitops-galaxy/{e}/database" or rr.get("property") != k:
+            err(f"{name}: key {k} reads {rr}")
+    if f'path "secret/data/gitops-galaxy/{e}/database"' not in policy:
+        err(f"vault/policies/database.hcl does not allow gitops-galaxy/{e}/database")
+    if wave(es) != "-1": err(f"{name}: sync-wave {wave(es)}, want -1")
+store = stores.get("vault")
+if store:
+    v = store["spec"]["provider"]["vault"]
+    k8s = v["auth"]["kubernetes"]
+    url = urlparse(v["server"])
+    svc_name, svc_ns = url.hostname.split(".")[0:2]
+    svcs = [d for d in yaml.safe_load_all(open(vault_render)) if d and d["kind"] == "Service"
+            and d["metadata"]["name"] == svc_name and d["metadata"].get("namespace") == svc_ns]
+    if not svcs or url.port not in [p["port"] for p in svcs[0]["spec"]["ports"]] or not url.hostname.endswith(".svc"):
+        err(f"SecretStore server {v['server']}: no such Service/port in the vault chart render")
+    if (v.get("path"), v.get("version")) != ("secret", "v2"): err(f"SecretStore path/version {v.get('path')}/{v.get('version')}")
+    if (k8s.get("mountPath"), k8s.get("role")) != ("kubernetes", "database"): err(f"SecretStore auth {k8s}")
+    sar = k8s.get("serviceAccountRef") or {}
+    if sar.get("name") != sa_name or sar.get("audiences") != [audience]:
+        err(f"SecretStore serviceAccountRef {sar}, want {sa_name} with audiences [{audience}]")
+    if wave(store) != "-2": err(f"SecretStore sync-wave {wave(store)}, want -2")
+sa = [d for d in docs if d["kind"] == "ServiceAccount" and d["metadata"]["name"] == sa_name]
+if not sa or wave(sa[0]) != "-2": err(f"ServiceAccount {sa_name}: missing or sync-wave not -2")
+for d in docs:
+    if d["kind"] in ("Cluster", "Database") and wave(d) != "0":
+        err(f"{d['kind']}/{d['metadata']['name']}: sync-wave {wave(d)}, want 0 (after the ExternalSecrets)")
+job = next(d for d in docs if d["kind"] == "Job" and d["metadata"]["name"] == "galaxy-db-test")
+names = {e["valueFrom"]["secretKeyRef"]["name"] for c in job["spec"]["template"]["spec"]["containers"]
+         for e in c.get("env", []) if "valueFrom" in e and "secretKeyRef" in e["valueFrom"]}
+if names != {"galaxy-db-role-app-dev"}: err(f"test Job reads Secrets {names}")
+for e in errors:
+    print("   ", e)
+sys.exit(1 if errors else 0)
+PY
+}
+# hba_simulate <cluster-render> <configuration.go>: build pg_hba.conf the way
+# the operator does (its own template from the pinned operator source, with
+# the rendered user lines in place of USER-DEFINED RULES), then evaluate
+# connections with PostgreSQL's rule: the FIRST matching line decides.
+# Proves offline that the project lines (a) let each role into its own
+# database only, and (b) can never block the operator's own access.
+hba_simulate() {
+  python3 - "$1" "$2" <<'PY'
+import re, sys, yaml
+render, conf = sys.argv[1:3]
+cl = next(d for d in yaml.safe_load_all(open(render)) if d and d["kind"] == "Cluster")["spec"]
+user_rules = (cl.get("postgresql") or {}).get("pg_hba") or []
+if any("${" in r for r in user_rules):
+    sys.exit("    ${podselector:...} lines are not simulated")
+tpl = open(conf).read().split("hbaTemplateString = `", 1)[1].split("`", 1)[0]
+tpl, n = re.subn(r"\{\{ range \$rule := \.UserRules \}\}.*?\{\{ end \}\}\{\{ end \}\}", lambda m: "\n".join(user_rules), tpl, flags=re.S)
+tpl, m = re.subn(r"\{\{ if \.LDAPConfiguration \}\}.*?\{\{ end \}\}", "", tpl, flags=re.S)
+tpl = tpl.replace("{{.DefaultAuthenticationMethod}}", "scram-sha-256")
+if n != 1 or m != 1 or "{{" in tpl:
+    sys.exit("    the operator's pg_hba template changed - check this simulation")
+lines = [l.split() for l in tpl.splitlines() if l.strip() and not l.lstrip().startswith("#")]
+def first_match(kind, ssl, user, db, replication=False):
+    for f in lines:
+        typ = f[0]
+        if typ == "local":
+            if kind != "local": continue
+            dbs, users, method = f[1], f[2], f[3]
+        else:
+            if kind != "tcp" or (typ == "hostssl" and not ssl) or (typ == "hostnossl" and ssl): continue
+            dbs, users, addr, method = f[1], f[2], f[3], f[4]
+            if addr != "all": sys.exit(f"    address {addr} not simulated")
+        dbs, users = dbs.split(","), users.split(",")
+        if replication:
+            db_ok = "replication" in dbs
+        else:
+            db_ok = "all" in dbs or db in dbs or ("sameuser" in dbs and db == user)
+        if db_ok and ("all" in users or user in users):
+            return method
+    return "no-match"
+cases = [
+    # who                                  kind     ssl   user                     database      repl   expected
+    ("app_dev -> app_dev",                 "tcp",   True, "app_dev",               "app_dev",    False, "scram-sha-256"),
+    ("app_staging -> app_staging",         "tcp",   True, "app_staging",           "app_staging",False, "scram-sha-256"),
+    ("app_prod -> app_prod (no TLS)",      "tcp",   False,"app_prod",              "app_prod",   False, "scram-sha-256"),
+    ("app_staging -> app_prod",            "tcp",   True, "app_staging",           "app_prod",   False, "reject"),
+    ("app_prod -> app_staging",            "tcp",   True, "app_prod",              "app_staging",False, "reject"),
+    ("app_dev -> postgres",                "tcp",   True, "app_dev",               "postgres",   False, "reject"),
+    ("app_dev -> template1",               "tcp",   False,"app_dev",               "template1",  False, "reject"),
+    ("operator/admin socket postgres",     "local", False,"postgres",              "app_prod",   False, "peer"),
+    ("socket app_staging (kubectl exec)",  "local", False,"app_staging",           "app_prod",   False, "peer"),
+    ("metrics exporter socket",            "local", False,"cnpg_metrics_exporter", "app_dev",    False, "peer"),
+    ("streaming_replica replication",      "tcp",   True, "streaming_replica",     "",           True,  "cert"),
+    ("streaming_replica -> postgres",      "tcp",   True, "streaming_replica",     "postgres",   False, "cert"),
+    ("pooler -> app_prod",                 "tcp",   True, "cnpg_pooler_pgbouncer", "app_prod",   False, "cert"),
+    ("other role -> app_dev (default)",    "tcp",   True, "someone_else",          "app_dev",    False, "scram-sha-256"),
+]
+bad = 0
+for who, kind, ssl, user, db, repl, want in cases:
+    got = first_match(kind, ssl, user, db, repl)
+    if got != want:
+        print(f"    {who}: first matching line gives {got}, want {want}")
+        bad = 1
+sys.exit(bad)
+PY
+}
+# mutate_cluster <render> <out> <python-expression on the Cluster spec "c">: a
+# changed copy of the render, for the self-tests below.
+mutate_cluster() {
+  python3 - "$1" "$2" "$3" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1])) if d]
+c = next(d for d in docs if d["kind"] == "Cluster")["spec"]
+exec(sys.argv[3])
+yaml.safe_dump_all(docs, open(sys.argv[2], "w"))
+PY
+}
+# The pg_hba template is fetched from the operator source at EXACTLY the
+# version the pinned operator chart deploys (its image tag).
+CNPG_OPERATOR_IMAGE_TAG="$(grep -oE 'ghcr.io/cloudnative-pg/cloudnative-pg:[0-9.]+' "$TMP/cnpg-operator.yaml" | head -1 | cut -d: -f2)"
+if python3 -c 'import yaml' 2>/dev/null; then
+  try "cluster render + vault-secrets.yaml + vault-init.sh + policy: roles, Secrets, store, waves consistent" \
+    db_secrets_consistent "$TMP/cnpg-cluster.yaml" database/vault-secrets.yaml
+  if curl -sf -m 20 -o "$TMP/configuration.go" \
+       "https://raw.githubusercontent.com/cloudnative-pg/cloudnative-pg/v${CNPG_OPERATOR_IMAGE_TAG}/pkg/postgres/configuration.go"; then
+    try "pg_hba first-match simulation with the operator v$CNPG_OPERATOR_IMAGE_TAG template (14 connections)" \
+      hba_simulate "$TMP/cnpg-cluster.yaml" "$TMP/configuration.go"
+  else
+    result 1 "pg_hba simulation: could not download the CloudNativePG v$CNPG_OPERATOR_IMAGE_TAG source"
+  fi
+  # Self-tests: each check must FAIL on a known-bad change.
+  hba_mutations() {
+    mutate_cluster "$TMP/cnpg-cluster.yaml" "$TMP/m1.yaml" 'c["postgresql"]["pg_hba"].reverse()'
+    if hba_simulate "$TMP/m1.yaml" "$TMP/configuration.go" >/dev/null; then echo "    lines swapped: not detected"; return 1; fi
+    mutate_cluster "$TMP/cnpg-cluster.yaml" "$TMP/m2.yaml" 'c["postgresql"]["pg_hba"].append("host all all all reject")'
+    if hba_simulate "$TMP/m2.yaml" "$TMP/configuration.go" >/dev/null; then echo "    reject for all users: not detected"; return 1; fi
+    mutate_cluster "$TMP/cnpg-cluster.yaml" "$TMP/m3.yaml" 'c["postgresql"]["pg_hba"][0] = "host all app_dev,app_staging,app_prod all scram-sha-256"'
+    if hba_simulate "$TMP/m3.yaml" "$TMP/configuration.go" >/dev/null; then echo "    'all' instead of 'sameuser': not detected"; return 1; fi
+  }
+  consistency_mutations() {
+    mutate_cluster "$TMP/cnpg-cluster.yaml" "$TMP/m4.yaml" 'c["managed"]["roles"][2]["superuser"] = True'
+    if db_secrets_consistent "$TMP/m4.yaml" database/vault-secrets.yaml >/dev/null; then echo "    superuser role: not detected"; return 1; fi
+    mutate_cluster "$TMP/cnpg-cluster.yaml" "$TMP/m5.yaml" 'del c["bootstrap"]["initdb"]["secret"]'
+    if db_secrets_consistent "$TMP/m5.yaml" database/vault-secrets.yaml >/dev/null; then echo "    initdb without secret: not detected"; return 1; fi
+    sed 's/deletionPolicy: Retain/deletionPolicy: Delete/' database/vault-secrets.yaml > "$TMP/m6.yaml"
+    if db_secrets_consistent "$TMP/cnpg-cluster.yaml" "$TMP/m6.yaml" >/dev/null; then echo "    deletionPolicy Delete: not detected"; return 1; fi
+    sed 's#key: gitops-galaxy/prod/database, property: password#key: gitops-galaxy/staging/database, property: password#' \
+      database/vault-secrets.yaml > "$TMP/m7.yaml"
+    if db_secrets_consistent "$TMP/cnpg-cluster.yaml" "$TMP/m7.yaml" >/dev/null; then echo "    prod reads the staging password: not detected"; return 1; fi
+  }
+  if [[ -s "$TMP/configuration.go" ]]; then
+    try "self-test: the pg_hba simulation FAILS for swapped lines, a reject-all line, 'all' instead of 'sameuser'" hba_mutations
+  fi
+  try "self-test: the consistency check FAILS for a superuser role, no initdb secret, deletionPolicy Delete, a crossed Vault path" \
+    consistency_mutations
+else
+  skip "database secrets checks: python3 with PyYAML not available"
 fi
 
 section "Summary"

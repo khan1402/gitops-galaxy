@@ -22,7 +22,7 @@ metadata:
 spec:
   description: CloudNativePG operator and the PostgreSQL cluster (namespace database)
   sourceRepos:
-    # This repo: the values files and the database test Job.
+    # This repo: the values files, the database test Job, the ESO objects.
     - https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
     # Official CloudNativePG Helm repository: operator + cluster charts.
     - https://cloudnative-pg.github.io/charts
@@ -42,7 +42,7 @@ spec:
       kind: MutatingWebhookConfiguration   # defaults filled into Cluster objects
     - group: admissionregistration.k8s.io
       kind: ValidatingWebhookConfiguration # wrong Cluster objects are rejected
-  # Namespaced kinds of both charts + database/test-job.yaml. PVCs, Secrets
+  # Namespaced kinds of both charts + the files in database/. PVCs, Secrets
   # and Services of the PostgreSQL instance are created by the OPERATOR, not
   # by ArgoCD, so they are not listed (they are then also not shown in the
   # Application's resource tree). Pod/ReplicaSet: see below.
@@ -65,6 +65,14 @@ spec:
       kind: Database
     - group: batch
       kind: Job                            # galaxy-db-test (PostSync hook)
+    # database/vault-secrets.yaml (Group 5): where to read the database
+    # passwords in Vault. Only these two ESO kinds - no PushSecret (writing
+    # back to Vault) and no generators. The Secrets themselves are made by
+    # ESO, not by ArgoCD, so Secret stays off this list.
+    - group: external-secrets.io
+      kind: SecretStore
+    - group: external-secrets.io
+      kind: ExternalSecret
     # Pod (+ ReplicaSet): the pods are never in Git - Kubernetes creates them
     # from the operator Deployment, the CNPG Cluster and the Job. They must
     # still be allowed here: ArgoCD v3.6.6 adds a child resource to the

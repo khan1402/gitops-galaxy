@@ -1118,7 +1118,8 @@ before the next; a VM snapshot is taken between steps):
   cause; if it still happens, the fix is an ignoreDifferences entry.
 - From 5c on, a sealed Vault after a VM boot makes the ExternalSecrets fail
   to refresh (the existing Kubernetes Secrets stay). How that shows in
-  ArgoCD health (and whether root waits for it) is decided in 5c.
+  ArgoCD health (and whether root waits for it) is decided in 5c. → Decided in
+  5c: `database` shows Degraded until unseal; vault-unseal.sh refreshes ESO.
 
 ### Step 5b - Did
 - **scripts/vault-init.sh** (WSL laptop, idempotent): initialize (1 key share,
@@ -1203,6 +1204,131 @@ before the next; a VM snapshot is taken between steps):
   **Cause:** the plugin reads the local CA when Vault runs in a pod; on the
   laptop there is none. **Fix:** the test-only switch above.
 
+### Step 5c - Did
+- **database/vault-secrets.yaml** (new, shipped by the Application
+  `database`): SecretStore `vault` (namespaced) and three ExternalSecrets
+  `galaxy-db-role-app-{dev,staging,prod}`. Each reads
+  `secret/gitops-galaxy/<env>/database` (keys username, password, dbname,
+  host, port) and writes a Secret of the same name, type
+  `kubernetes.io/basic-auth`, label `cnpg.io/reload: "true"`.
+- **database/cluster-values.yaml:** managed roles `app_dev`, `app_staging`,
+  `app_prod` (ensure present, login, no superuser/createdb/createrole,
+  passwordSecret = the ESO Secret); `initdb.secret.name:
+  galaxy-db-role-app-dev`; two pg_hba lines:
+  `host sameuser app_dev,app_staging,app_prod all scram-sha-256` and
+  `host all app_dev,app_staging,app_prod all reject`.
+- **Sync waves inside `database`:** ServiceAccount eso-vault + SecretStore
+  -2, ExternalSecrets -1, chart objects (Cluster, Database) 0, test Job
+  PostSync.
+- **argocd/projects/platform.yaml:** `external-secrets.io` SecretStore and
+  ExternalSecret added to the namespace whitelist (nothing else).
+- **database/test-job.yaml:** reads `galaxy-db-role-app-dev`.
+- **scripts/create-secrets.sh:** no longer creates database passwords.
+- **scripts/vault-init.sh:** import order per environment: ESO Secret
+  `galaxy-db-role-app-<env>` first, then the pre-5c names; new step 8 asks
+  ESO to read Vault at once.
+- **scripts/vault-lib.sh `eso_refresh`**, called by vault-init.sh and
+  vault-unseal.sh: annotates every SecretStore (`force-sync=<time>`), waits
+  until Ready (max 30 s), then annotates the ExternalSecrets.
+- **scripts/deploy-all.sh:** 8 steps; vault-init.sh runs after `vault` and
+  `external-secrets` are Healthy and before `database` is awaited; if the
+  first `database` sync already failed, one new sync is requested.
+- **scripts/demo/db-secrets.sh** (new, read-only, ~15 s): SecretStore Ready,
+  ExternalSecrets SecretSynced, Secrets basic-auth/owned/labelled, managed
+  roles reconciled with the current Secret version, role attributes,
+  pg_hba_file_rules order, logins (own DB OK, staging→prod and prod→staging
+  refused by pg_hba), CONNECT privilege false.
+- **scripts/validate.sh:** ESO CRD schemas from the pinned chart (strict) for
+  vault-secrets.yaml; platform fence incl. vault-secrets.yaml; new section 9
+  (consistency check across Cluster render, ESO objects, vault-init.sh and the
+  Vault policy; pg_hba first-match simulation with the operator's own
+  template; self-tests of both); section 8 fake kubectl covers the new import
+  order and eso_refresh; `--live` also runs db-secrets.sh.
+
+### Step 5c - Decisions
+- **New Secret names (`galaxy-db-role-app-<env>`), old ones retired by hand.**
+  ESO v2.15.0 with creationPolicy Owner silently adopts and overwrites an
+  existing Secret that has no controller owner (pkg/controllers/
+  externalsecret/externalsecret_controller.go, applyOwnership), and fails on
+  one owned by another controller (galaxy-db-app is owned by the Cluster).
+  New names avoid both: the old Secrets stay untouched until the new path is
+  proven, so a `git revert` is a complete rollback until then.
+- **creationPolicy Owner + deletionPolicy Retain, refreshInterval 1m.**
+  A provider error (Vault sealed, unreachable, login refused) marks the
+  ExternalSecret failed and returns BEFORE any write, so the Secret is never
+  emptied or deleted. Retain additionally keeps the Secret if the Vault path
+  ever answers with no data (Delete would remove it). Owner gives an
+  ownerReference: a Secret edited or deleted by hand is restored at once.
+  Owner also means deleting the ExternalSecret (e.g. removing it from Git)
+  deletes its Secret; PostgreSQL then keeps the role's last password and the
+  operator reports the role in `cannotReconcile`.
+- **Always a `target.template`.** Without one, ESO copies the ExternalSecret's
+  labels AND annotations onto the Secret (externalsecret_controller_template.go,
+  setMetadata) - including ArgoCD's tracking annotation, so ArgoCD would
+  treat the Secret as its own resource.
+- **`initdb.secret` = the managed role's Secret.** The operator keeps the
+  initdb owner's password in line with the bootstrap Secret
+  (internal/management/controller/instance_controller.go, reconcileUser)
+  AND a managed role's password in line with its passwordSecret
+  (internal/management/controller/roles/runnable.go, getPassword). Two
+  different Secrets for app_dev would overwrite each other. With
+  `initdb.secret` set, the operator stops generating `galaxy-db-app`
+  (api/v1/cluster_funcs.go, ShouldInitDBCreateApplicationSecret). Changing
+  bootstrap on a running cluster is accepted (the webhook's
+  validateClusterChanges has no bootstrap check) and only read at creation.
+- **pg_hba order verified in the source**, CloudNativePG v1.31.0
+  pkg/postgres/configuration.go (hbaTemplateString):
+  lines 98-107 `# FIXED RULES` (`local all cnpg_metrics_exporter peer`,
+  `local all all peer map=local`, `hostssl ... streaming_replica ... cert`,
+  `hostssl all cnpg_pooler_pgbouncer all cert`), line 111
+  `# USER-DEFINED RULES` (the cluster's `postgresql.pg_hba`, line 114),
+  line 128 `host all all all scram-sha-256` (default). PostgreSQL takes the
+  first matching line, so the operator's own access is decided before the
+  project lines. The two project lines name only the three app roles, so
+  every other role still reaches the default line.
+- **Second barrier: CONNECT.** Operator 1.31 revokes CONNECT from PUBLIC on
+  the initdb database and every Database-resource database at creation
+  (docs: declarative_database_management.md, "Default for new databases";
+  code: pkg/management/postgres/metrics_exporter_role.go,
+  RestrictDatabaseConnect). The cluster was created with 1.31.0, so the
+  roles can connect only to the database they own. The Database resource's
+  `spec.permissions` could set this explicitly, but cluster chart 0.9.0
+  does not render that field; db-secrets.sh checks it live with
+  has_database_privilege instead.
+- **ESO objects in the `database` Application, not a new one:** only inside
+  one Application can sync waves guarantee "Secrets exist before the Cluster
+  is applied".
+- **Health: ArgoCD's built-in checks** for ExternalSecret and SecretStore
+  (Ready True → Healthy, False → Degraded) - no custom Lua. Consequence:
+  while Vault is sealed, `database` is Degraded (PostgreSQL keeps running);
+  vault-unseal.sh makes it Healthy again.
+- **ESO refresh after unseal:** ESO v2.15.0's "flood gate" (flag
+  `enable-flood-gate`, default true) skips ExternalSecrets while the store is
+  not Ready, and both controllers retry errors with a growing pause (up to
+  about 16 min). An annotation change is a new event and is handled at once,
+  so vault-unseal.sh/vault-init.sh annotate the stores, then the
+  ExternalSecrets (eso_refresh).
+- **db-secrets.sh runs psql inside the PostgreSQL pod over TCP to
+  127.0.0.1**: the same `host` pg_hba lines apply as for any pod (address
+  `all`), and no extra pod is needed. The Service path is covered by the
+  test Job. The password goes Secret → `base64 -d` → pipe →
+  `kubectl exec -i` stdin → PGPASSWORD inside the pod.
+
+### Step 5c - Problem / Fix (offline)
+- **Problem:** the validate.sh patch failed with "unterminated string": the
+  inner `PY` heredoc lines ended the outer heredoc. **Fix:** a different
+  outer delimiter.
+- **Problem:** a fence mutation test first "passed" with a Python KeyError
+  (the mutation removed only the `kind:` line). **Fix:** the mutation
+  removes the whole list entry; the fence then reports the three
+  ExternalSecrets as "kind not in namespaceResourceWhitelist".
+- **Problem:** pg_hba could not be checked offline against a running
+  PostgreSQL. **Fix:** validate.sh downloads configuration.go at the
+  operator's image tag (1.31.0, read from the rendered operator chart),
+  builds pg_hba.conf from the operator's own template plus the rendered
+  lines, and evaluates 14 connections first-match; it stops if the template
+  changes shape.
+
 ## Review runbook notes
 Collected for the final README.
 - **After every VM boot: `bash scripts/vault-unseal.sh` (WSL laptop).** Vault
@@ -1212,6 +1338,11 @@ Collected for the final README.
   manager). It holds the only unseal key; without it Vault's data is lost.
 - Demo order for secrets: `bash scripts/demo/vault-status.sh` first - it
   FAILs with the hint if Vault is sealed.
+- While Vault is sealed the Application `database` is Degraded (its
+  ExternalSecrets cannot refresh; PostgreSQL and its Secrets are fine).
+  vault-unseal.sh asks ESO to refresh at once, so it is Healthy again within
+  about a minute. (From step 5c.)
+- Database secrets demo: `bash scripts/demo/db-secrets.sh`.
 
 ---
 
@@ -1297,7 +1428,7 @@ Run in order. Mark each line when it has passed on the live cluster.
 
 ### Group 5
 Step 5a - Vault + External Secrets Operator installed (Vault not initialized yet):
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline)
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (offline; proven by the step 5b run, which includes every 5a check)
 - [x] WSL: after the push: Applications `vault` and `external-secrets` Synced/Healthy, root Synced/Healthy (9 Applications; external-secrets OutOfSync/Progressing ~2 min during the first image pulls, then Synced/Healthy and stayed, 2026-12-16)
 - [x] WSL: namespaces vault + external-secrets with Pod Security restricted, quota + LimitRange
 - [x] WSL: vault-0 Running 1/1, PVC data-vault-0 Bound 1Gi; `vault status` → Initialized false, Sealed true, Storage Type raft, Version 2.2.2 (HA Enabled true: Raft storage always reports HA support, also with one node)
@@ -1309,13 +1440,27 @@ Step 5a - Vault + External Secrets Operator installed (Vault not initialized yet
 - [x] Proxmox: VM snapshot `group5a-done`
 
 Step 5b - Vault initialized, configured, first secrets:
-- [ ] WSL: `bash scripts/install-tools.sh` → vault 2.2.2 installed, PATH check `OK`
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (incl. section 8)
-- [ ] WSL: after the push: ServiceAccount database/eso-vault exists, Application database Synced/Healthy (test Job PASS)
-- [ ] WSL: `git check-ignore -v security/secrets/vault-init.json` → matched by .gitignore (BEFORE vault-init.sh)
-- [ ] WSL: `bash scripts/vault-init.sh` → 7 steps OK; dev + staging imported, prod imported or generated
-- [ ] WSL: vault-init.json mode 600, second copy made; `git status` does not list it
-- [ ] WSL: `bash scripts/vault-init.sh` again → everything "kept"
-- [ ] WSL: `bash scripts/demo/vault-status.sh` → RESULT: PASS (incl. the real Kubernetes login)
-- [ ] WSL: restart test: delete pod vault-0 → vault + root Applications stay Synced/Healthy while sealed; vault-status.sh FAIL "sealed"; `bash scripts/vault-unseal.sh` → vault-status.sh PASS
-- [ ] WSL: Group 1-4 still fine: `bash scripts/demo/argocd-status.sh`, `bash scripts/demo/db-status.sh` → RESULT: PASS
+- [x] WSL: `bash scripts/install-tools.sh` → vault 2.2.2 installed, PATH check `OK`
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (incl. section 8)
+- [x] WSL: after the push: ServiceAccount database/eso-vault exists, Application database Synced/Healthy (test Job PASS)
+- [x] WSL: `git check-ignore -v security/secrets/vault-init.json` → matched by .gitignore (BEFORE vault-init.sh)
+- [x] WSL: `bash scripts/vault-init.sh` → 7 steps OK; dev, staging and prod all IMPORTED from the existing Secrets (2026-12-16)
+- [x] WSL: vault-init.json mode 600, second copy made; `git status` does not list it
+- [x] WSL: `bash scripts/vault-init.sh` again → everything "kept" (6 "kept" lines)
+- [x] WSL: `bash scripts/demo/vault-status.sh` → RESULT: PASS, 39 checks (incl. the real Kubernetes login of database/eso-vault and all refusals)
+- [x] WSL: restart test: delete pod vault-0 → vault + root Applications stayed Synced (Progressing ~1 s, then Healthy) while sealed; vault-status.sh FAIL "sealed"; `bash scripts/vault-unseal.sh` → vault-status.sh PASS
+- [x] WSL: Group 1-4 still fine: `bash scripts/demo/argocd-status.sh`, `bash scripts/demo/db-status.sh` → RESULT: PASS (9 apps Synced/Healthy)
+- [x] Committed as e65cd2a
+
+Step 5c - database passwords from Vault via ESO, managed roles, pg_hba:
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (51 PASS, incl. section 9)
+- [ ] WSL: before the push: pod galaxy-db-1 RESTARTS/AGE noted; Vault unsealed (`bash scripts/demo/vault-status.sh` → PASS)
+- [ ] WSL: `kubectl apply -f argocd/projects/platform.yaml` (whitelist first), then push
+- [ ] WSL: Application database Synced/Healthy; SecretStore vault Ready; 3 ExternalSecrets SecretSynced; 3 Secrets galaxy-db-role-app-* (basic-auth); test Job PASS
+- [ ] WSL: new and old Secrets hold the same password (cmp, nothing printed) for dev/staging/prod
+- [ ] WSL: galaxy-db-1 not restarted; Cluster managedRolesStatus: 3 reconciled, cannotReconcile empty
+- [ ] WSL: `bash scripts/demo/db-secrets.sh` → RESULT: PASS (own DB OK, cross logins refused by pg_hba, CONNECT false)
+- [ ] WSL: Cluster spec no longer names the old Secrets; deleted galaxy-db-app-staging, galaxy-db-app-prod, galaxy-db-app; db-secrets.sh + db-test-job.sh PASS again
+- [ ] WSL: sealed-Vault test: delete pod vault-0 → Secrets unchanged (same resourceVersion), database Degraded, logins still work; `bash scripts/vault-unseal.sh` → database Healthy within ~1 min, db-secrets.sh PASS
+- [ ] WSL: Group 1-4 still fine: argocd-status.sh, argocd-rbac.sh, db-status.sh, db-test-job.sh, db-persistence.sh, vault-status.sh → PASS
+- [ ] Proxmox: VM snapshot `group5c-done`
