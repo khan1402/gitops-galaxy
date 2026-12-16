@@ -18,6 +18,9 @@
 #                  JRE 21 and the Groovy 4 jar go to ~/.local/share/groovy-check
 #                  (about 60 MB). Jenkins' own linter checks the declarative
 #                  structure live (scripts/demo/jenkins-status.sh).
+#   groovy-run     - (only with --groovy) runs a Groovy script with the same
+#                  JRE + jar: validate.sh runs the Jenkinsfile's loop guard
+#                  rule with test cases
 #
 # Every download is checked against the SHA-256 checksum the project publishes,
 # so a broken or changed download is never installed.
@@ -166,6 +169,13 @@ if [[ "${1:-}" == "--groovy" ]]; then
     > "$TMP/groovy-syntax"
   install -m 0755 "$TMP/groovy-syntax" "$BIN_DIR/groovy-syntax"
   echo "==> groovy-syntax installed: $BIN_DIR/groovy-syntax"
+  printf '%s\n' \
+    '#!/usr/bin/env bash' \
+    '# groovy-run <script.groovy> [args] - run a Groovy script (from scripts/install-tools.sh --groovy)' \
+    "exec \"$GDIR/$JRE_RELEASE-jre/bin/java\" -cp \"$jar\" groovy.ui.GroovyMain \"\$@\"" \
+    > "$TMP/groovy-run"
+  install -m 0755 "$TMP/groovy-run" "$BIN_DIR/groovy-run"
+  echo "==> groovy-run installed: $BIN_DIR/groovy-run"
 fi
 
 # --- PATH check -----------------------------------------------------------------------------

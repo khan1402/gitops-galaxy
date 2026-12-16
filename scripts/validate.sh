@@ -260,6 +260,76 @@ PY
 }
 try "names match: credentials, containers, bot authors, [skip ci] in the Image Updater commit title" pipeline_names
 
+# Loop guard: (1) the change log is read with the two approved getters (full
+# message, the name in the commit) and never with the cut title (entry.msg) or
+# the Jenkins user (entry.author); (2) the rule itself, cut out of the
+# Jenkinsfile and run with Groovy, on commits like the ones that reach it.
+loop_guard_static() {
+  python3 - <<'PY'
+import re, yaml
+# code only - the comments explain entry.msg / entry.author on purpose
+jf = "\n".join(l for l in open("Jenkinsfile").read().splitlines() if not l.strip().startswith("//"))
+casc = yaml.safe_load(yaml.safe_load(open("manifests/cicd/jenkins-casc.yaml"))["data"]["casc.yaml"])
+approved = set(casc["security"]["scriptApproval"]["approvedSignatures"])
+errors = []
+for getter, sig in (("authorName", "getAuthorName"), ("comment", "getComment")):
+    if f"entry.{getter}" not in jf:
+        errors.append(f"changeLog() does not read entry.{getter}")
+    if f"method hudson.plugins.git.GitChangeSet {sig}" not in approved:
+        errors.append(f"GitChangeSet {sig} is not approved in jenkins-casc.yaml")
+for bad in re.findall(r"entry\.(msg|author\b(?!Name)|getMsg|getAuthor\(\))", jf):
+    errors.append(f"the Jenkinsfile still reads entry.{bad} (cut title / Jenkins user)")
+for e in errors:
+    print("   ", e)
+raise SystemExit(1 if errors else 0)
+PY
+}
+try "loop guard reads the FULL message + the commit's own name (approved getters), not entry.msg/entry.author" loop_guard_static
+
+loop_guard_rule() {
+  local t="$TMP/loop-guard-test.groovy"
+  sed -n '/^\/\/ --- loop guard rule: begin/,/^\/\/ --- loop guard rule: end/p' Jenkinsfile > "$t"
+  grep -q "def loopGuardVerdict" "$t" || { echo "    rule markers not found in the Jenkinsfile"; return 1; }
+  cat >> "$t" <<'GROOVY'
+// --- test cases (validate.sh) ---
+// The git plugin's title cut (GitChangeSet.splitString, TRUNCATE_LIMIT 72):
+// shows why the full message is needed.
+String cut72(String msg) {
+    if (msg.length() <= 72 || !msg.contains(' ')) return msg
+    int s = msg.lastIndexOf(' ', 72)
+    return s == -1 ? msg.substring(0, msg.indexOf(' ')) : msg.substring(0, s)
+}
+List bots = 'argocd-image-updater,jenkins-gitops-galaxy'.tokenize(',')
+String longTitle = 'ci may read its AppProjects + image-updater app; rollback = ignoreTags commit, wait for live ImageUpdater, then tags commit [skip ci]'
+assert longTitle.length() > 72
+assert !cut72(longTitle).contains('[skip ci]')     // the bug: the cut title lost it
+def cases = [
+    [author: 'someone',               message: longTitle + '\n',                         want: '[skip ci] in the title - no build'],
+    [author: 'someone',               message: 'fix: short title\n\nbody line\n[skip ci]\n', want: '[skip ci] in the message body - no build'],
+    [author: 'someone',               message: 'demo [skip ci]\n',                         want: '[skip ci] in the title - no build'],
+    [author: 'jenkins-gitops-galaxy', message: 'ci(jenkins): something long enough to be cut at seventy-two characters\n', want: 'bot author - no build'],
+    [author: 'argocd-image-updater',  message: 'chore(image-updater): app-dev images\n',  want: 'bot author - no build'],
+    [author: 'someone',               message: 'feat: change the page title\n',          want: 'needs a build'],
+    [author: 'jenkins',               message: 'feat: a user named like the e-mail part\n', want: 'needs a build'],
+    [author: '',                      message: '',                                         want: 'needs a build'],
+]
+int bad = 0
+for (c in cases) {
+    String got = loopGuardVerdict(c.author, c.message, bots)
+    if (got != c.want) { println "    ${c.author}: '${firstLine(c.message)}' -> '${got}' (expected '${c.want}')"; bad++ }
+}
+assert firstLine(longTitle + '\nbody') == longTitle
+if (bad) { System.exit(1) }
+println "    ${cases.size()} cases OK"
+GROOVY
+  groovy-run "$t"
+}
+if command -v groovy-run >/dev/null; then
+  try "loop guard rule (Groovy, from the Jenkinsfile): [skip ci] in a >72-char title or the body, bot authors" loop_guard_rule
+else
+  skip "loop guard rule: groovy-run not installed (scripts/install-tools.sh --groovy)"
+fi
+
 next_version_cases() {
   printf '%s\n' 1.0.0 1.0.7 1.1.0 latest ci-build-3 2.0.0 > "$TMP/tags.txt"
   printf '%s\n' 1.0.9 > "$TMP/ignored.txt"

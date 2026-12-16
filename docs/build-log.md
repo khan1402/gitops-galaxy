@@ -713,8 +713,10 @@ Sources: docs/user-guide/helm.md and the hook code in
   `argocd-image-updater` / `jenkins-gitops-galaxy`, or with `[skip ci]` in
   the title, do not need a build. Builds started by hand always run. A
   polling build with an empty change log (first poll of a job without
-  builds) is skipped too. Checked in the source: the git plugin's change log
-  uses the COMMITTER name (default setting) and the title as message;
+  builds) is skipped too. `[skip ci]` counts anywhere in the FULL message
+  (title or body). Checked in the source: the loop guard reads the git
+  plugin's `GitChangeSet.getAuthorName()` (the COMMITTER name by default) and
+  `getComment()` (the full message) - approved in JCasC, see Problem / Fix;
   RunWrapper.getChangeSets and the ChangeLogSet getters are on the sandbox
   whitelist; lightweight(false) makes the Jenkinsfile checkout record the
   change log (workflow-cps CpsScmFlowDefinition, setChangelog(true)).
@@ -793,6 +795,39 @@ Sources: docs/user-guide/helm.md and the hook code in
   adds an image that is NOT live at all. No v1.5.1 setting compares with Git.
   **Fix:** Jenkins writes the rollback tags itself (decision above).
   **Recovery:** the commit 1e8b8cf by hand (both tags -> 1.0.2, [skip ci]).
+- **Problem (live, build #10):** a full build ran (1.0.5, SUCCESS) for the
+  commit 68faf55 although its title ended with "[skip ci]". The loop guard
+  log showed the title cut at about 72 characters, without "[skip ci]".
+  **Cause (checked in the git plugin source, GitChangeSet.java):**
+  `getMsg()` returns the TITLE cut by `splitString(title, TRUNCATE_LIMIT=72)`
+  at the last space before character 72, unless the global git setting
+  `showEntireCommitSummaryInChanges` is on (default off). The full message is
+  `getComment()`. Same check for the author: `entry.author` is a Jenkins
+  USER found by the commit's name; when no such user exists, the plugin
+  creates one from the e-mail's local part, so `author.fullName` is then the
+  e-mail part, not the name (consistent with the log of build #10, which
+  shows a short user name, not the name in the commit). For
+  `jenkins-gitops-galaxy` (jenkins@gitops-galaxy.local) it would be
+  "jenkins" - the bot rule would fail, and the rollback titles (> 72
+  characters) would lose "[skip ci]" too: every rollback would start a new
+  build. `argocd-image-updater` only worked because its e-mail part is the
+  same as its name.
+  **Fix:** the loop guard reads `entry.comment` (full message: "[skip ci]" in
+  the title OR the body counts) and `entry.authorName` (the name in the
+  commit). Neither getter is on the sandbox whitelist (an SCM Jenkinsfile
+  always runs in the sandbox - CpsScmFlowDefinition), so JCasC approves
+  exactly these two signatures (`security.scriptApproval.approvedSignatures`;
+  checked: ScriptApproval is `@Symbol("scriptApproval")` with a
+  `setApprovedSignatures` setter, which REPLACES all approvals on each start).
+  Not chosen: `showEntireCommitSummaryInChanges` - it gives the full TITLE
+  only (no body) and does not fix the author.
+  **Tests:** validate.sh checks that the change log uses the two approved
+  getters (not entry.msg / entry.author), and runs the rule itself, cut out of
+  the Jenkinsfile, with Groovy (`groovy-run`, from install-tools.sh --groovy):
+  a 130-character title with [skip ci] at the end (and that the 72-character
+  cut loses it), [skip ci] only in the body, both bot names, a user called
+  "jenkins". jenkins-loop-guard.sh now pushes four commits (two bots, a
+  104-character title, a body-only marker).
 - **Problem (review, before the live run): race in the one-commit rollback.**
   The Image Updater reads ignoreTags from the LIVE ImageUpdater, which ArgoCD's
   Application "image-updater" applies up to ~35 s after the commit. In that
@@ -908,7 +943,10 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [ ] WSL: `bash scripts/install-argocd.sh` AGAIN → role ci gets `projects, get` + get on image-updater/image-updater (helm upgrade; the ci token stays valid)
 - [ ] WSL: `bash scripts/demo/argocd-rbac.sh` → RESULT: PASS (55 cases incl. ci)
 - [ ] WSL: `bash scripts/demo/jenkins-status.sh` → RESULT: PASS (linter: "successfully validated")
-- [ ] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (time: ...)
+- [x] Live bug found: build #10 ran for 68faf55 ([skip ci] at the end of a ~130-character title) - fixed, see Problem / Fix
+- [ ] WSL: `bash scripts/install-tools.sh --groovy` → groovy-run installed (offline loop guard test in validate.sh)
+- [ ] Jenkins UI → Manage Jenkins → In-process Script Approval: the two GitChangeSet signatures are listed as approved (after the restart with the new JCasC)
+- [ ] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (time: ...): 4 commits (2 bots, 104-character title, body-only marker), build NOT_BUILT
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...)
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
 - [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` → RESULT: PASS (time: ...): commits 1/2 (ignoreTags) and 2/2 (tags) by jenkins-gitops-galaxy, no Image Updater tag commit after 1/2; build log shows "live ImageUpdater ... ignores X" and "Image Updater ran with the new ignoreTags"

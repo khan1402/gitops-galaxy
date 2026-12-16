@@ -354,15 +354,11 @@ def loopGuard() {
          "${commits.size()} new commit(s):"
     int needed = 0
     for (c in commits) {
-        String verdict = 'needs a build'
-        if (bots.contains(c.author)) {
-            verdict = 'bot author - no build'
-        } else if (c.msg.contains('[skip ci]')) {
-            verdict = '[skip ci] - no build'
-        } else {
+        String verdict = loopGuardVerdict(c.author, c.message, bots)
+        if (verdict == 'needs a build') {
             needed++
         }
-        echo "      ${c.id}  ${c.author}: ${c.msg}  -> ${verdict}"
+        echo "      ${c.id}  ${c.author}: ${firstLine(c.message)}  -> ${verdict}"
     }
     if (!byPolling) {
         echo '>>> [Loop guard] RUN: started by hand - only polling builds are filtered'
@@ -386,16 +382,50 @@ def skipBuild(String reason) {
 // The job loads the Jenkinsfile with a full checkout (lightweight(false) in
 // jenkins-casc.yaml), so the change log exists before any pod starts.
 // @NonCPS: the change log objects cannot be saved between pipeline steps.
+// Read from the git plugin's change set (hudson.plugins.git.GitChangeSet):
+//   authorName  the name IN the commit (committer by default) - NOT
+//               entry.author.fullName: that is a Jenkins user looked up by
+//               the name, and created from the e-mail's local part when no
+//               such user exists ("jenkins" for jenkins@gitops-galaxy.local)
+//   comment     the FULL message (title + body) - NOT entry.msg: the title
+//               cut at the last space before 72 characters, which drops a
+//               "[skip ci]" at the end of a long title
+// Both getters are not on the sandbox whitelist; jenkins-casc.yaml approves
+// exactly these two (security.scriptApproval). Checked in the git plugin source.
 @NonCPS
 def changeLog() {
     def out = []
     for (changeSet in currentBuild.changeSets) {
         for (entry in changeSet.items) {
-            out.add([id: entry.commitId.substring(0, 7), author: entry.author.fullName, msg: entry.msg])
+            out.add([id: entry.commitId.substring(0, 7), author: entry.authorName ?: '', message: entry.comment ?: ''])
         }
     }
     return out
 }
+
+// --- loop guard rule: begin (scripts/validate.sh runs this part offline) ---
+// loopGuardVerdict(author, message, bots): does this ONE commit need a build?
+//   a bot author (exact name)         -> no build
+//   "[skip ci]" anywhere in the FULL message (title or body) -> no build
+def loopGuardVerdict(String author, String message, List bots) {
+    if (bots.contains(author)) {
+        return 'bot author - no build'
+    }
+    if (firstLine(message).contains('[skip ci]')) {
+        return '[skip ci] in the title - no build'
+    }
+    if ((message ?: '').contains('[skip ci]')) {
+        return '[skip ci] in the message body - no build'
+    }
+    return 'needs a build'
+}
+
+def firstLine(String message) {
+    String m = (message ?: '').trim()
+    int nl = m.indexOf('\n')
+    return nl < 0 ? m : m.substring(0, nl).trim()
+}
+// --- loop guard rule: end ---
 
 // guarded(reason) { ... }: run a deploy step. If it fails, the stage is red,
 // the build is FAILED, the remaining deploy stages are skipped and the
