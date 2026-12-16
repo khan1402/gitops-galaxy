@@ -6,8 +6,10 @@
 #      in database/cluster-values.yaml (Cluster galaxy-db, 1 instance, 2Gi,
 #      one database per environment)
 #   2. this repo: "$values" for that values file AND the folder database/,
-#      but only test-job.yaml from it - the Job galaxy-db-test, a PostSync hook
-#      that connects to PostgreSQL after every sync and must print PASS.
+#      but only two files from it: test-job.yaml - the Job galaxy-db-test, a
+#      PostSync hook that connects to PostgreSQL after every sync and must
+#      print PASS - and eso-vault-serviceaccount.yaml, the identity this
+#      namespace uses to log in to Vault (Group 5).
 # The chart's own "helm test" Job is ignored by ArgoCD (Helm test hooks have
 # no sync phase), hence the separate test Job.
 apiVersion: argoproj.io/v1alpha1
@@ -34,7 +36,8 @@ spec:
       ref: values
       path: database
       directory:
-        include: test-job.yaml          # the *-values.yaml files are not Kubernetes objects
+        # the *-values.yaml files are not Kubernetes objects
+        include: "{test-job.yaml,eso-vault-serviceaccount.yaml}"
   destination:
     server: https://kubernetes.default.svc
     namespace: database

@@ -16,6 +16,9 @@ kubeconfig
 # Any *.env in security/secrets/ is a real secrets file.
 security/secrets/secrets.env
 security/secrets/*.env
+# Vault's unseal key + root token (scripts/vault-init.sh) - the keys to every
+# secret in Vault. Lost = Vault data unrecoverable; leaked = every secret leaked.
+security/secrets/*.json
 .env
 
 # Helm: packaged charts and downloaded chart dependencies are build output

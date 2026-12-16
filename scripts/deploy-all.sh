@@ -76,6 +76,8 @@ Everything is deployed and managed by ArgoCD.
   ArgoCD UI : http://argocd.192.168.0.122.nip.io/
   Jenkins   : http://jenkins.192.168.0.122.nip.io/
   App (dev) : http://app-dev.192.168.0.122.nip.io/
+Next (once): Vault - initialize, unseal, configure, load the first secrets
+  bash scripts/vault-init.sh          (after every VM boot: bash scripts/vault-unseal.sh)
 Next (once): the ArgoCD token for Jenkins
   argocd login argocd.192.168.0.122.nip.io:80 --grpc-web --plaintext --username admin
   bash scripts/create-ci-token.sh

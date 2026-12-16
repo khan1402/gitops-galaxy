@@ -24,9 +24,12 @@
 #      Updater config, ci/next-version.sh cases, and ci/gitops.sh against a
 #      throw-away local Git repository (reads, ignoreTags + spec.info commits;
 #      the edited files must pass kubeconform -strict)
+#   8. Vault: policy files formatted (vault policy fmt); vault-init.sh,
+#      vault-status.sh and vault-unseal.sh against a local throw-away Vault
+#      server (the pinned CLI binary, 127.0.0.1 only) with a fake kubectl
 # Needs network access to download schemas and the pinned charts (read only).
 # Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform;
-# groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
+# vault; groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
 # git; yamllint and shellcheck (those two are skipped if missing).
 set -euo pipefail
 
@@ -107,7 +110,7 @@ try "app-dev image tags only in values-dev-images.yaml, one version for both ima
 section "3. Manifests, AppProjects, Applications"
 try "kubeconform manifests/ database/test-job.yaml argocd/ (with ArgoCD CRD schemas)" \
   kconform -schema-location default -schema-location "$CRD_SCHEMAS" \
-    manifests database/test-job.yaml argocd/install/namespace.yaml \
+    manifests database/test-job.yaml database/eso-vault-serviceaccount.yaml argocd/install/namespace.yaml \
     argocd/root-app.yaml argocd/projects argocd/apps
 
 # --- 4. Third-party charts with our values ----------------------------------------------
@@ -122,7 +125,7 @@ try "kubeconform cloudnative-pg $CNPG_OPERATOR_VERSION (CRDs skipped)" \
   kconform -skip CustomResourceDefinition "$TMP/cnpg-operator.yaml"
 helm template galaxy-db cluster --repo "$CNPG_REPO" --version "$CNPG_CLUSTER_VERSION" \
   -n database -f database/cluster-values.yaml --skip-tests > "$TMP/cnpg-cluster.yaml"
-{ echo "---"; cat database/test-job.yaml; } >> "$TMP/cnpg-cluster.yaml"
+{ echo "---"; cat database/test-job.yaml; echo "---"; cat database/eso-vault-serviceaccount.yaml; } >> "$TMP/cnpg-cluster.yaml"
 try "kubeconform cluster $CNPG_CLUSTER_VERSION + test Job (CNPG schemas from the catalog)" \
   kconform -schema-location default -schema-location "$CRD_SCHEMAS" "$TMP/cnpg-cluster.yaml"
 helm template argocd-image-updater argocd-image-updater --repo https://argoproj.github.io/argo-helm \
@@ -582,6 +585,127 @@ if [[ "${1:-}" == "--live" ]]; then
   for demo in argocd-status.sh argocd-rbac.sh db-status.sh image-updater-status.sh jenkins-status.sh; do
     try "scripts/demo/$demo" bash "scripts/demo/$demo"
   done
+fi
+
+# --- 8. Vault policies and scripts ------------------------------------------------------
+section "8. Vault: policies and scripts (local throw-away Vault, no cluster)"
+# policies_formatted: every policy file is exactly as "vault policy fmt" writes it.
+policies_formatted() {
+  local f
+  for f in vault/policies/*.hcl; do
+    cp "$f" "$TMP/fmt.hcl"
+    if ! vault policy fmt "$TMP/fmt.hcl" >/dev/null || ! cmp -s "$f" "$TMP/fmt.hcl"; then
+      echo "    $f is not formatted (vault policy fmt)"; return 1
+    fi
+  done
+}
+# vault_scripts_e2e: run vault-init.sh, vault-status.sh and vault-unseal.sh
+# against a real Vault server (the pinned CLI binary in server mode, Raft
+# storage in $TMP, 127.0.0.1 only) and a fake kubectl that answers like the
+# cluster. Proves: init + unseal + kv-v2 + auth + policies + roles + import
+# of existing passwords; a second run changes nothing; the demo passes
+# (except the real Kubernetes login, which needs the cluster); no secret
+# value is ever printed; sealed -> FAIL with the hint, vault-unseal.sh fixes
+# it; the two init-file guards stop with a clear error.
+vault_scripts_e2e() {
+  local d="$TMP/vault-e2e" port=18299 pid out rc=0
+  mkdir -p "$d/raft" "$d/bin"
+  cat > "$d/vault.hcl" <<EOF
+storage "raft" {
+  path    = "$d/raft"
+  node_id = "vault-0"
+}
+listener "tcp" {
+  address     = "127.0.0.1:$port"
+  tls_disable = 1
+}
+api_addr      = "http://127.0.0.1:$port"
+cluster_addr  = "http://127.0.0.1:$((port - 1))"
+disable_mlock = true
+EOF
+  cat > "$d/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+# fake kubectl (validate.sh): answers like the cluster for the Vault scripts
+case "$*" in
+  "get pod vault-0 -n vault") exit 0 ;;
+  port-forward*) exec sleep 600 ;;              # Vault already listens on the port
+  wait\ pod*) exit 0 ;;
+  "get secret galaxy-db-app -n database -o jsonpath={.data.password}") printf 'dev-secret-123' | base64 ;;
+  "get secret galaxy-db-app-staging -n database -o jsonpath={.data.password}") printf 'staging-secret-456' | base64 ;;
+  "get secret galaxy-db-app-prod -n database"*) exit 1 ;;   # missing -> random password
+  "get application vault -n argocd"*) printf 'Synced/Healthy' ;;
+  "get pods,pvc -n vault") echo "pod/vault-0 Running" ;;
+  "get pvc data-vault-0 -n vault"*) printf 'Bound 1Gi' ;;
+  "get serviceaccount eso-vault -n database") exit 1 ;;
+  *) echo "fake kubectl: unexpected: $*" >&2; exit 99 ;;
+esac
+EOF
+  chmod +x "$d/bin/kubectl"
+  start_server() {
+    vault server -config="$d/vault.hcl" > "$d/server.log" 2>&1 &
+    pid=$!
+    local i
+    for ((i = 0; i < 40; i++)); do
+      curl -s -o /dev/null -m 1 "http://127.0.0.1:$port/v1/sys/health" && return 0
+      sleep 0.25
+    done
+    echo "    local Vault did not start (port $port busy?)"; return 1
+  }
+  # Everything below runs in a subshell with the test environment; the server
+  # is stopped whatever happens.
+  start_server || return 1
+  (
+    set +e
+    # shellcheck disable=SC2030  # the fake kubectl is meant for this subshell only
+    export PATH="$d/bin:$PATH" VAULT_LOCAL_PORT=$port VAULT_INIT_FILE="$d/vault-init.json" VAULT_TEST_OUTSIDE_CLUSTER=1
+    unset VAULT_TOKEN
+    fail() { echo "    $*"; exit 1; }
+    bash scripts/vault-init.sh > "$d/init1.log" 2>&1 || { tail -5 "$d/init1.log"; fail "vault-init.sh (first run) failed"; }
+    [[ "$(stat -c %a "$d/vault-init.json")" == "600" ]] || fail "vault-init.json is not mode 600"
+    bash scripts/vault-init.sh > "$d/init2.log" 2>&1 || fail "vault-init.sh (second run) failed"
+    [[ "$(grep -c 'kept' "$d/init2.log")" -ge 6 ]] || fail "second run changed something (expected 'kept' everywhere)"
+    export VAULT_ADDR="http://127.0.0.1:$port"
+    VAULT_TOKEN="$(jq -r .root_token "$d/vault-init.json")"; export VAULT_TOKEN
+    [[ "$(vault kv get -field=password -mount=secret gitops-galaxy/dev/database)" == "dev-secret-123" ]] \
+      || fail "dev password not imported exactly (no newline, same value)"
+    [[ "$(vault kv get -field=password -mount=secret gitops-galaxy/prod/database | wc -c)" -eq 48 ]] \
+      || fail "prod password not generated (48 hex characters)"
+    unset VAULT_TOKEN VAULT_ADDR
+    bash scripts/demo/vault-status.sh > "$d/status.log" 2>&1
+    fails="$(grep -c '^FAIL' "$d/status.log")"
+    [[ "$fails" -eq 1 ]] && grep -q '^FAIL  ServiceAccount database/eso-vault exists' "$d/status.log" \
+      || { grep '^FAIL' "$d/status.log"; fail "vault-status.sh: expected only the cluster-only login check to fail"; }
+    [[ "$(grep -c '^PASS' "$d/status.log")" -ge 29 ]] || fail "vault-status.sh: too few PASS lines"
+    grep -qE 'dev-secret-123|staging-secret-456|"root_token"|hvs\.' "$d"/*.log \
+      && fail "a secret value or token was printed"
+    VAULT_ADDR="http://127.0.0.1:$port" VAULT_TOKEN="$(jq -r .root_token "$d/vault-init.json")" vault operator seal >/dev/null
+    grep -q 'Vault is sealed: run  bash scripts/vault-unseal.sh' <<<"$(bash scripts/demo/vault-status.sh 2>&1)" \
+      || fail "vault-status.sh does not report a sealed Vault"
+    bash scripts/vault-unseal.sh > "$d/unseal.log" 2>&1 && grep -q 'sealed=false' "$d/unseal.log" \
+      || fail "vault-unseal.sh did not unseal"
+    grep -q 'already unsealed' <<<"$(bash scripts/vault-unseal.sh 2>&1)" || fail "vault-unseal.sh second run"
+    mv "$d/vault-init.json" "$d/hold.json"
+    grep -q 'is missing' <<<"$(bash scripts/vault-init.sh 2>&1)" || fail "guard: initialized Vault without the init file"
+    mv "$d/hold.json" "$d/vault-init.json"
+    exit 0
+  ) || rc=1
+  kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  # Guard 2: a NEW (empty) Vault and an old init file -> refuse.
+  if [[ "$rc" -eq 0 ]]; then
+    rm -rf "$d/raft"; mkdir -p "$d/raft"
+    start_server || return 1
+    # shellcheck disable=SC2031  # PATH here is the script's own, unchanged
+    out="$(PATH="$d/bin:$PATH" VAULT_LOCAL_PORT=$port VAULT_INIT_FILE="$d/vault-init.json" bash scripts/vault-init.sh 2>&1 || true)"
+    grep -q 'belongs to an older Vault' <<<"$out" || { echo "    guard: old init file + new Vault"; rc=1; }
+    kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+  fi
+  return "$rc"
+}
+if command -v vault >/dev/null; then
+  try "vault/policies/*.hcl formatted (vault policy fmt)" policies_formatted
+  try "vault-init.sh / vault-status.sh / vault-unseal.sh against a local Vault (init, re-run, import, no values printed, sealed + unseal, guards)" vault_scripts_e2e
+else
+  skip "Vault checks: vault CLI not installed (bash scripts/install-tools.sh)"
 fi
 
 section "Summary"

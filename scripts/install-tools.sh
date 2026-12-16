@@ -13,6 +13,11 @@
 #   crane        - copies/changes container images directly in the registry
 #                  (no Docker needed): the Image Updater demos push test
 #                  versions with it
+#   vault        - HashiCorp Vault CLI (same version as the Vault server,
+#                  vault/values.yaml): scripts/vault-init.sh, vault-unseal.sh
+#                  and the Vault demos talk to Vault with it through
+#                  "kubectl port-forward"; validate.sh checks the policy files
+#                  with "vault policy fmt"
 #   groovy-syntax  - (only with --groovy) checks the Jenkinsfile's Groovy syntax
 #                  offline, used by scripts/validate.sh. Needs Java: a Temurin
 #                  JRE 21 and the Groovy 4 jar go to ~/.local/share/groovy-check
@@ -35,6 +40,7 @@ HELM_VERSION=v4.3.3           # Helm 4 = current stable major version
 ARGOCD_VERSION=v3.6.6         # must match the ArgoCD server (argocd/install/values.yaml)
 KUBECONFORM_VERSION=v0.8.0
 CRANE_VERSION=v0.22.1         # go-containerregistry (latest release, 2026-09-04)
+VAULT_VERSION=2.2.2           # must match the Vault server (vault/values.yaml); checked 2026-12-16
 # --groovy only (checked 2026-12-15): Temurin JRE + Groovy jar from Maven Central
 JRE_RELEASE=jdk-21.0.13.1+2
 JRE_FILE=OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz
@@ -130,6 +136,22 @@ else
   install -m 0755 "$TMP/crane" "$BIN_DIR/crane"
 fi
 
+# --- vault ------------------------------------------------------------------------------
+# Published as a zip. Unpacked with python3 (always present) instead of
+# "unzip", which a fresh WSL Ubuntu does not have.
+if installed vault "v$VAULT_VERSION" version; then
+  echo "==> vault $VAULT_VERSION already installed - skipped"
+else
+  echo "==> vault $VAULT_VERSION"
+  base="https://releases.hashicorp.com/vault/${VAULT_VERSION}"
+  file="vault_${VAULT_VERSION}_linux_amd64.zip"
+  download "$base/$file" "$TMP/$file"
+  download "$base/vault_${VAULT_VERSION}_SHA256SUMS" "$TMP/vault.sums"
+  verify "$TMP/$file" "$(awk -v f="$file" '$2 == f {print $1}' "$TMP/vault.sums")"
+  python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract("vault", sys.argv[2])' "$TMP/$file" "$TMP"
+  install -m 0755 "$TMP/vault" "$BIN_DIR/vault"
+fi
+
 # --- groovy-syntax (optional) ------------------------------------------------------------
 if [[ "${1:-}" == "--groovy" ]]; then
   GDIR="$HOME/.local/share/groovy-check"
@@ -184,7 +206,7 @@ fi
 echo
 echo "==> Which copy the shell runs:"
 path_ok=true
-for tool in kubectl helm argocd kubeconform crane; do
+for tool in kubectl helm argocd kubeconform crane vault; do
   found="$(command -v "$tool" || echo "not on PATH")"
   if [[ "$found" == "$BIN_DIR/$tool" ]]; then
     echo "  OK    $tool -> $found"
