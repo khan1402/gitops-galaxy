@@ -319,19 +319,24 @@ for (c in cases) {
     if (got != c.want) { println "    ${c.author}: '${firstLine(c.message)}' -> '${got}' (expected '${c.want}')"; bad++ }
 }
 assert firstLine(longTitle + '\nbody') == longTitle
+// Empty change log of a polling build: first build vs a poll that overlapped
+// with the start of the previous build (it already built the commits).
+assert emptyChangeLogReason(null).contains('first build of this job')
+assert emptyChangeLogReason(15).startsWith('no new commits since build #15 - it already built them')
+assert !emptyChangeLogReason(15).contains('first')
 if (bad) { System.exit(1) }
 println "    ${cases.size()} cases OK"
 GROOVY
   groovy-run "$t"
 }
 if command -v groovy-run >/dev/null; then
-  try "loop guard rule (Groovy, from the Jenkinsfile): [skip ci] in a >72-char title or the body, bot authors" loop_guard_rule
+  try "loop guard rule (Groovy, from the Jenkinsfile): [skip ci] in a >72-char title or the body, bot authors, empty change log reason" loop_guard_rule
 else
   skip "loop guard rule: groovy-run not installed (scripts/install-tools.sh --groovy)"
 fi
 
 next_version_cases() {
-  printf '%s\n' 1.0.0 1.0.7 1.1.0 latest ci-build-3 2.0.0 > "$TMP/tags.txt"
+  printf '%s\n' 1.0.0 1.0.7 1.1.0 latest ci-build-3 ci-build-3-broken 2.0.0 > "$TMP/tags.txt"
   printf '%s\n' 1.0.9 > "$TMP/ignored.txt"
   [[ "$(bash ci/next-version.sh 1.0 "$TMP/tags.txt" "$TMP/ignored.txt" 2>/dev/null)" == "1.0.10" ]] \
     && [[ "$(bash ci/next-version.sh 1.0 "$TMP/tags.txt" 2>/dev/null)" == "1.0.8" ]] \
@@ -369,7 +374,7 @@ PY
   rt_iu '["1.0.10"]';         expect 1.0.9  "ignored version skipped" || return 1
   printf '%s\n' 1.0.1 1.0.9 1.0.10 1.0.11 > "$b"; cp "$b" "$f"
   rt_iu '["1.0.1*"]';         expect 1.0.9  "ignoreTags glob pattern" || return 1
-  printf '%s\n' 1.0.2 1.1.0 2.0.0 latest ci-build-7 1.0.3-rc1 v1.0.5 1.0 > "$b"; cp "$b" "$f"
+  printf '%s\n' 1.0.2 1.1.0 2.0.0 latest ci-build-7 ci-build-7-broken 1.0.3-rc1 v1.0.5 1.0 > "$b"; cp "$b" "$f"
   rt_iu '[]';                 expect 1.0.2  "outside ~1.0 and non-X.Y.Z tags skipped" || return 1
   printf '%s\n' 1.0.3 1.0.4 > "$b"; printf '%s\n' 1.0.3 > "$f"
   rt_iu '[]';                 expect 1.0.3  "version must exist for BOTH images" || return 1

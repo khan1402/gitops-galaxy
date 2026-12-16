@@ -12,7 +12,8 @@
 //  2. Test + build      in parallel: Ruff/Bandit/pytest | Kaniko builds both images
 //                       into tar files (not pushed yet) | Trivy database download
 //  3. Scan              Trivy on the tars: stop on a CRITICAL vulnerability with a fix
-//  4. Publish           crane pushes both images as X.Y.Z to Docker Hub
+//  4. Publish           crane uploads both images as ci-build-N, then tags both X.Y.Z
+//                       right after each other (about 1 s apart)
 //  5. Image Updater     wait for its Git commit: values-dev-images.yaml = X.Y.Z
 //  6. Deploy (ArgoCD)   argocd app sync + watch: app-dev Synced, Healthy, pods on X.Y.Z
 //  7. Health check      through the Ingress: HTTP 200, page shows X.Y.Z, 2 frontend pods
@@ -211,25 +212,40 @@ pipeline {
                             env.PUBLISHED = 'true'
                             guarded("publishing ${env.VERSION} to Docker Hub failed") {
                                 container('crane') {
-                                    // DEMO_BROKEN: the built image is pushed under a tag the Image
-                                    // Updater ignores (ci-build-N, not X.Y.Z); X.Y.Z is then a copy
-                                    // with a start command that exits at once (crane mutate --cmd).
-                                    // The app code and the Dockerfiles stay untouched.
+                                    // Two phases, so that both X.Y.Z tags appear about 1 s apart:
+                                    //   1. upload: both images under tags the Image Updater ignores
+                                    //      (not X.Y.Z): ci-build-N. This is the slow part (layers).
+                                    //   2. tag: "crane tag" adds X.Y.Z to both, one after the other -
+                                    //      only a small manifest upload each, the layers are there.
+                                    // Uploading X.Y.Z directly took ~11 s between the two images: an
+                                    // Image Updater run in between committed the backend alone.
+                                    // DEMO_BROKEN: phase 1 also makes ci-build-N-broken = a copy with a
+                                    // start command that exits at once (crane mutate --cmd); phase 2
+                                    // tags that copy as X.Y.Z. App code and Dockerfiles stay untouched.
                                     sh '''
+                                        src="ci-build-$BUILD_NUMBER"
+                                        for c in backend frontend; do
+                                          repo="$IMAGE_REPO_PREFIX-$c"
+                                          echo ">>> [Publish] 1/2 upload $repo:ci-build-$BUILD_NUMBER"
+                                          crane push "$c.tar" "$repo:ci-build-$BUILD_NUMBER"
+                                          if [ "${DEMO_BROKEN:-false}" = "true" ]; then
+                                            echo ">>> [Publish] DEMO_BROKEN: $repo:ci-build-$BUILD_NUMBER-broken = the built image, but it exits at start"
+                                            crane mutate "$repo:ci-build-$BUILD_NUMBER" \
+                                              --cmd "sh,-c,echo DEMO_BROKEN - Jenkins build $BUILD_NUMBER made this image exit on purpose >&2; exit 1" \
+                                              --tag "$repo:ci-build-$BUILD_NUMBER-broken"
+                                            src="ci-build-$BUILD_NUMBER-broken"
+                                          fi
+                                        done
+                                        t0=$(date +%s)
+                                        for c in backend frontend; do
+                                          echo ">>> [Publish] 2/2 tag $IMAGE_REPO_PREFIX-$c:$src as $VERSION ($(date -u +%T))"
+                                          crane tag "$IMAGE_REPO_PREFIX-$c:$src" "$VERSION"
+                                        done
+                                        echo ">>> [Publish] both $VERSION tags created within $(( $(date +%s) - t0 )) s"
                                         : > build-info.txt
                                         for c in backend frontend; do
                                           repo="$IMAGE_REPO_PREFIX-$c"
-                                          if [ "${DEMO_BROKEN:-false}" = "true" ]; then
-                                            echo ">>> [Publish] DEMO_BROKEN: $repo:$VERSION = the built image, but it exits at start"
-                                            crane push "$c.tar" "$repo:ci-build-$BUILD_NUMBER"
-                                            crane mutate "$repo:ci-build-$BUILD_NUMBER" \
-                                              --cmd "sh,-c,echo DEMO_BROKEN - Jenkins build $BUILD_NUMBER made this image exit on purpose >&2; exit 1" \
-                                              --tag "$repo:$VERSION"
-                                          else
-                                            echo ">>> [Publish] $repo:$VERSION"
-                                            crane push "$c.tar" "$repo:$VERSION"
-                                          fi
-                                          echo "$c: $repo:$VERSION@$(crane digest "$repo:$VERSION")" >> build-info.txt
+                                          echo "$c: $repo:$VERSION@$(crane digest "$repo:$VERSION") (from $src)" >> build-info.txt
                                         done
                                         echo "commit: ${GIT_COMMIT:-unknown}" >> build-info.txt
                                         cat build-info.txt
@@ -363,7 +379,17 @@ def loopGuard() {
     if (!byPolling) {
         echo '>>> [Loop guard] RUN: started by hand - only polling builds are filtered'
     } else if (commits.isEmpty()) {
-        skipBuild('no new commits to inspect (first poll of this job)')
+        def prev = currentBuild.previousBuild
+        if (prev != null) {
+            // Evidence for the reason (see emptyChangeLogReason): this build
+            // waited in the queue while #N ran (one build at a time), so it
+            // starts about when #N ends.
+            long gap = Math.round((currentBuild.startTimeInMillis - prev.startTimeInMillis) / 1000.0d)
+            long took = Math.round(prev.duration / 1000.0d)
+            echo ">>> [Loop guard] this build started ${gap} s after build #${prev.number} started " +
+                 "(#${prev.number} took ${took} s)"
+        }
+        skipBuild(emptyChangeLogReason(prev == null ? null : prev.number))
     } else if (needed == 0) {
         skipBuild("all ${commits.size()} new commit(s) are bot commits or [skip ci]")
     } else {
@@ -418,6 +444,19 @@ def loopGuardVerdict(String author, String message, List bots) {
         return '[skip ci] in the message body - no build'
     }
     return 'needs a build'
+}
+
+// emptyChangeLogReason(previous build number or null): why a POLLING build
+// has no new commits. Checked in the source (git plugin GitSCM, polling):
+// polling compares main with the checkout data of the NEWEST build. A poll
+// right after build #N started - before #N recorded its checkout - falls back
+// to an older build, finds main "not built" and queues one more build; #N then
+// builds those commits, so that build's change log (since #N) is empty.
+def emptyChangeLogReason(Integer previous) {
+    if (previous == null) {
+        return 'no new commits to inspect: first build of this job (nothing to compare with)'
+    }
+    return "no new commits since build #${previous} - it already built them (the poll overlapped with its start)"
 }
 
 def firstLine(String message) {
@@ -544,6 +583,15 @@ def rollback() {
         recordInGit("ci(jenkins): app-dev rolled back to ${env.ROLLBACK_VERSION} (${env.VERSION} failed)", '')
         env.ROLLBACK_OK = 'true'
         echo ">>> [Rollback] ROLLBACK SUCCEEDED: app-dev runs ${env.ROLLBACK_VERSION} again and passed the health check"
+        // Same as the success path: the root app applies the recorded result now,
+        // so the Application shows it when the build ends. A delay here does
+        // not undo the rollback - only a warning.
+        try {
+            argocd('bash ci/argocd.sh refresh root && ' +
+                   'bash ci/argocd.sh wait-info "$APP" "Pipeline result" "$RESULT_TEXT" 90')
+        } catch (err) {
+            echo ">>> [Rollback] WARNING: app-dev spec.info does not show the result yet (${err.getMessage()})"
+        }
     } catch (err) {
         echo ">>> [Rollback] ROLLBACK FAILED: ${err.getMessage()}"
     }

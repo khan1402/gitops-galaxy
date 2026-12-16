@@ -18,6 +18,8 @@
 #   version_gt A B           true if A > B
 #   registry_login           log crane in to Docker Hub (temporary config)
 #   push_test_version NEW    copy the current dev images as NEW, with APP_VERSION=NEW
+#   wait_pipeline_result WANT [SEC]  wait (default 60 s) until app-dev's spec.info
+#                            "Pipeline result" is WANT; prints the value it ends with
 
 # Shared settings, used by the scripts that load this file.
 # shellcheck disable=SC2034
@@ -29,6 +31,21 @@ IU_NAME=app-dev                                  # the ImageUpdater object
 IMAGES_FILE=charts/gitops-galaxy/values-dev-images.yaml
 GIT_REPO_URL="https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git"
 APP_URL="http://app-dev.192.168.0.122.nip.io/"
+
+# wait_pipeline_result <want> [seconds]: the pipeline's last Git commit
+# (spec.info) reaches the Application through the root app - usually within
+# seconds, but a slow ArgoCD poll can add up to a minute.
+wait_pipeline_result() {
+  local want="$1" timeout="${2:-60}" start=$SECONDS now
+  while true; do
+    now="$(kubectl get application app-dev -n argocd -o jsonpath='{.spec.info[?(@.name=="Pipeline result")].value}' 2>/dev/null || true)"
+    if [[ "$now" == "$want" ]] || (( SECONDS - start >= timeout )); then
+      echo "$now"; return 0
+    fi
+    printf '  %2d s  spec.info "Pipeline result" is "%s" - waiting (max %d s)\n' "$((SECONDS - start))" "$now" "$timeout" >&2
+    sleep 3
+  done
+}
 
 is_semver() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 

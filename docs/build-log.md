@@ -693,9 +693,20 @@ Sources: docs/user-guide/helm.md and the hook code in
   tar file (`--no-push`), Trivy scans the tar, crane pushes. Reason: any new
   1.0.x tag on Docker Hub is deployed by the Image Updater - a tag pushed
   before the scan could go live even if the scan fails.
-- **DEMO_BROKEN**: the built image is pushed as `ci-build-<N>` (not X.Y.Z, so
-  the updater ignores it); X.Y.Z is a copy with `crane mutate --cmd` that
-  exits at once. App code and Dockerfiles stay untouched.
+- **Publish in two phases** (changed after the live test, see Problem / Fix):
+  1. upload both images as `ci-build-<N>` (not X.Y.Z - the Image Updater
+  ignores it); 2. `crane tag` both as X.Y.Z right after each other (only a
+  small manifest each - about 1 s for both). Docker Hub cannot tag two
+  repositories at once, and no order of the two tags closes the gap (an
+  Image Updater run reads backend, then frontend; either tag can fall
+  between). So a run CAN still see only one of them - now in about 1 s of
+  every 30 s interval instead of ~11 s. Then it writes the other one 30 s
+  later; the pipeline's "Image Updater" stage waits until Git has BOTH, and
+  the deploy check needs both - so a split commit costs time, never a wrong
+  result. jenkins-run.sh prints (information) whether both came in one commit.
+- **DEMO_BROKEN**: phase 1 also makes `ci-build-<N>-broken` = a copy with
+  `crane mutate --cmd` that exits at once; phase 2 tags that copy as X.Y.Z.
+  App code and Dockerfiles stay untouched.
 - **Failure detection** (ci/argocd.sh deploy, checked in the v3.6.6 source):
   a Degraded Deployment fails the sync operation (gitops-engine
   sync_context.go), so "Degraded" or "operation Failed" = deploy failed.
@@ -747,6 +758,21 @@ Sources: docs/user-guide/helm.md and the hook code in
 - **ci token outside secrets.env**: ArgoCD generates it, so a script stores it
   straight in its own Secret (valid 180 days, renewed by running the script
   again). Its own Secret, so create-secrets.sh never overwrites it.
+
+### Live evidence (rollback of a crashing version)
+- **Build #14** (DEMO_BROKEN, 1.0.6): the broken 1.0.6 was detected
+  (Deployment Degraded at 310 s of the build).
+- **Rollback commits:** 1/2 9410229 (1.0.6 into ignoreTags) -> the pipeline
+  waited for the live ImageUpdater -> 2/2 68f6c38 (tags back to 1.0.5); both
+  by jenkins-gitops-galaxy.
+- **The Image Updater agreed:** no tag commit by it after 1/2; afterwards 4
+  runs with `images_updated=0`.
+- **Result:** app-dev Synced/Healthy on 1.0.5, page shows 1.0.5,
+  "ROLLBACK SUCCEEDED" in the log, build FAILED (as designed).
+- **Loop guard:** build #15 skipped all 5 rollback-related bot commits
+  (titles > 72 characters); jenkins-loop-guard.sh PASS (4 verdicts, 40 s).
+- One check failed (spec.info timing) and two side findings (split tag
+  commit, wrong skip reason): see Problem / Fix.
 
 ### Problem / Fix
 - **Problem:** a Secret that does not exist yet (the ci token on a fresh
@@ -828,6 +854,38 @@ Sources: docs/user-guide/helm.md and the hook code in
   cut loses it), [skip ci] only in the body, both bot names, a user called
   "jenkins". jenkins-loop-guard.sh now pushes four commits (two bots, a
   104-character title, a body-only marker).
+- **Problem (live, build #14):** jenkins-rollback.sh failed ONE check:
+  spec.info still said "FAILED: 1.0.6 - rolling back" (a few minutes later it
+  showed the final result). The final record commit (326a97a) was pushed,
+  but rollback() did not refresh root and wait, like the success path does.
+  **Fix:** after the last record, rollback() refreshes root and waits (90 s)
+  for spec.info "Pipeline result" (a delay only warns - the rollback is done).
+  jenkins-rollback.sh and jenkins-run.sh wait up to 60 s for spec.info
+  (`wait_pipeline_result` in image-lib.sh) before they fail.
+- **Problem (live, build #14):** Publish pushed backend 1.0.6 at 166 s and
+  frontend 1.0.6 at 177 s. An Image Updater run in between committed the
+  backend alone (0c7fa66 "zeek14/galaxy-backend: 1.0.5 -> 1.0.6"), the
+  frontend followed in 34013cc - Git briefly had mixed versions.
+  **Fix:** Publish in two phases (decision above): the gap between the two
+  X.Y.Z tags goes from ~11 s to about 1 s (logged: "both X.Y.Z tags created
+  within N s").
+- **Problem (live, build #16):** a polling build with an EMPTY change log was
+  skipped with "first poll of this job" - wrong: #15 before it had 5 commits.
+  **Cause (checked in the source):** the git plugin's polling
+  (GitSCM.compareRemoteRevisionWithImpl) compares the newest commit on main
+  with the checkout data (BuildData) of `project.getLastBuild()` - the NEWEST
+  build, also a running one. If that build has not recorded its checkout yet,
+  `getBuildData()` walks back to an older build. So a poll right after #15
+  started (before its Jenkinsfile checkout was recorded) compared main with
+  #14, found it "not built" and queued #16. #15 then built exactly those
+  commits; #16's change log is computed against #15 (computeChangeLog with
+  the previous build's BuildData) and is empty. (The workflow plugin's
+  `pollingBaselines` are not used by the git plugin's polling.)
+  **Fix:** the reason is now accurate: "first build of this job" only when
+  there is no previous build; otherwise "no new commits since build #N - it
+  already built them (the poll overlapped with its start)", plus a log line
+  with the timing (this build started N s after #N started, #N took M s).
+  Skipping stays the result. validate.sh tests both reasons.
 - **Problem (review, before the live run): race in the one-commit rollback.**
   The Image Updater reads ignoreTags from the LIVE ImageUpdater, which ArgoCD's
   Application "image-updater" applies up to ~35 s after the commit. In that
@@ -852,8 +910,10 @@ Sources: docs/user-guide/helm.md and the hook code in
 - Kaniko is archived upstream (v1.24.0 is the last release); it still works.
 - Pipeline time to be measured live (expected 5-8 min); the slowest parts are
   the two Kaniko builds and the Image Updater's 30 s interval.
-- Each DEMO_BROKEN run leaves `ci-build-<N>` tags on Docker Hub (harmless,
-  ignored by the updater and by the version choice).
+- Every build leaves a `ci-build-<N>` tag on Docker Hub (DEMO_BROKEN also
+  `ci-build-<N>-broken`): harmless, ignored by the updater, the next version
+  and the rollback target (non-X.Y.Z). Docker Hub does not support deleting
+  tags through the registry API (crane delete), so they stay.
 - **Known limitation - Image Updater v1.5.1 text sort:** with two versions
   live at once (during a rollout), the "current" tag is the first one in
   ArgoCD's text-sorted image list, and as text "1.0.10" < "1.0.9". Example:
@@ -946,9 +1006,10 @@ Run in order. Mark each line when it has passed on the live cluster.
 - [x] Live bug found: build #10 ran for 68faf55 ([skip ci] at the end of a ~130-character title) - fixed, see Problem / Fix
 - [ ] WSL: `bash scripts/install-tools.sh --groovy` → groovy-run installed (offline loop guard test in validate.sh)
 - [ ] Jenkins UI → Manage Jenkins → In-process Script Approval: the two GitChangeSet signatures are listed as approved (after the restart with the new JCasC)
-- [ ] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (time: ...): 4 commits (2 bots, 104-character title, body-only marker), build NOT_BUILT
+- [x] WSL: `bash scripts/demo/jenkins-loop-guard.sh --push` → RESULT: PASS (40 s): 4 commits (2 bots, 104-character title, body-only marker), build NOT_BUILT
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh` → RESULT: PASS (pipeline time: ...)
 - [ ] WSL: `bash scripts/demo/jenkins-run.sh --commit` → polling build, RESULT: PASS
-- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` → RESULT: PASS (time: ...): commits 1/2 (ignoreTags) and 2/2 (tags) by jenkins-gitops-galaxy, no Image Updater tag commit after 1/2; build log shows "live ImageUpdater ... ignores X" and "Image Updater ran with the new ignoreTags"
+- [x] WSL: `bash scripts/demo/jenkins-rollback.sh` (build #14, 1.0.6 DEMO_BROKEN) → every check PASS except spec.info (timing, fixed): see "Live evidence" in Group 4
+- [ ] WSL: `bash scripts/demo/jenkins-rollback.sh` again → RESULT: PASS incl. spec.info "rolled back"; Publish log "both X.Y.Z tags created within ~1 s"
 - [ ] Browser: ArgoCD UI app-dev → Info shows "Pipeline build" / "Pipeline result"
 - [ ] Slack: messages for SUCCESS and ROLLED_BACK arrived

@@ -117,7 +117,7 @@ verify "app-dev runs $before again: $(deployed_versions)" test "$(deployed_versi
 page="$(page_versions "$APP_URL")"
 echo "$APP_URL -> $page"
 verify "page shows Frontend $before and Backend $before" grep -q "Frontend $before.*Backend $before" <<<"$page"
-result_info="$(kubectl get application app-dev -n argocd -o jsonpath='{.spec.info[?(@.name=="Pipeline result")].value}')"
+result_info="$(wait_pipeline_result "FAILED: $broken - rolled back to $before")"
 echo "app-dev spec.info 'Pipeline result': $result_info"
 verify "spec.info says '$broken - rolled back to $before'" test "$result_info" = "FAILED: $broken - rolled back to $before"
 

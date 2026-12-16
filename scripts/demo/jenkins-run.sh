@@ -12,6 +12,8 @@
 #   - the build: test -> build -> scan -> publish X.Y.Z -> Image Updater commit ->
 #     ArgoCD sync -> health check -> result recorded in the Application
 #   - result SUCCESS; Docker Hub has both images X.Y.Z
+#   - info (not a check): both tags in ONE Image Updater commit (Publish tags
+#     both images about 1 s apart)
 #   - Git: values-dev-images.yaml has X.Y.Z (commit by argocd-image-updater - every
 #     FORWARD update is the Image Updater's; Jenkins writes the tags only for a
 #     rollback, see jenkins-rollback.sh), the pipeline's own commit
@@ -86,6 +88,19 @@ verify "values-dev-images.yaml on main has $version for both images" \
 tag_author="$(git log -1 --format='%an' FETCH_HEAD -- "$IMAGES_FILE")"
 verify "the tag commit (forward update) was made by the Image Updater (author '$tag_author')" \
   test "$tag_author" = "argocd-image-updater"
+# Information, not a check: Publish creates both X.Y.Z tags about 1 s apart,
+# so the Image Updater normally writes both in ONE commit. A run that falls
+# exactly into that second writes them in two commits (harmless: the
+# pipeline waits until Git has both).
+tag_commit="$(git log -1 --format=%h FETCH_HEAD -- "$IMAGES_FILE")"
+both="$(git show "$tag_commit" -- "$IMAGES_FILE" | grep -c "^+ *tag: \"$version\"" || true)"
+publish_line="$(console "$n" | grep -o '>>> \[Publish\] both .*' | head -1 || true)"
+echo "info: ${publish_line:->>> [Publish] (line not found)}"
+if [[ "$both" == "2" ]]; then
+  echo "info: the Image Updater wrote both tags in ONE commit ($tag_commit)"
+else
+  echo "info: the Image Updater wrote the tags in two commits (last: $tag_commit) - a run fell between the two tags"
+fi
 info_author="$(git log -1 --format='%an' FETCH_HEAD -- argocd/apps/app-dev.yaml)"
 verify "spec.info of app-dev was committed by the pipeline (author '$info_author')" test "$info_author" = "jenkins-gitops-galaxy"
 
@@ -99,8 +114,8 @@ echo "$APP_URL -> $page"
 verify "page shows Frontend $version and Backend $version" grep -q "Frontend $version.*Backend $version" <<<"$page"
 
 step "The Application resource, updated by the pipeline through Git (spec.info)"
+result_info="$(wait_pipeline_result "SUCCESS: $version live")"
 run kubectl get application app-dev -n argocd -o jsonpath='{range .spec.info[*]}{.name}: {.value}{"\n"}{end}'
-result_info="$(kubectl get application app-dev -n argocd -o jsonpath='{.spec.info[?(@.name=="Pipeline result")].value}')"
 verify "spec.info 'Pipeline result' = 'SUCCESS: $version live' (got '$result_info')" test "$result_info" = "SUCCESS: $version live"
 
 echo
