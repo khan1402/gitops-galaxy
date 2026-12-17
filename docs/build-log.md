@@ -1465,8 +1465,10 @@ before the next; a VM snapshot is taken between steps):
   `images [env]`, `promote`, `restore`; `record --env` for spec.info of
   app-staging/app-prod. dev commands (record, rollback, wait-images) work as
   before.
-- **ci/argocd.sh running <app> <version>**: one read, PASS only if Synced,
-  Healthy and the pods run only that version.
+- **ci/argocd.sh running <app> <version> [sec]**: the gate; waits (default
+  180 s) until the app is Synced, Healthy, no operation Running and the pods
+  run only that version; a wrong version fails at once (first version was a
+  single read - see Step 5e Problem / Fix (live), build #38).
 - **Job parameters** (manifests/cicd/jenkins-casc.yaml, Job DSL):
   PROMOTE_TO_PROD (default true), PROMOTE_VERSION (default empty),
   DEMO_FAIL_STAGING (default false); DEMO_BROKEN unchanged.
@@ -1487,7 +1489,7 @@ before the next; a VM snapshot is taken between steps):
 
 ### Step 5e - Decisions
 - **Gate in two places.** Live (`argocd.sh running`: the source app runs the
-  version now) and Git (`gitops.sh promote`, checked again on every push
+  version, waiting for a rollout to settle) and Git (`gitops.sh promote`, checked again on every push
   attempt against the newest main): both tags of the source file are the
   version AND app-<source> "Pipeline result" says the pipeline checked it
   there ("SUCCESS: X live..." or "... rolled back to X" - a rollback also
@@ -1538,6 +1540,43 @@ before the next; a VM snapshot is taken between steps):
 - **Timing** (from the build log): a normal dev build 5-8 min, a dev
   rollback 6-9 min; each promotion adds about 1.5-2 min (pod rollout, the
   HPA's first metrics, 6+ health-check requests, spec.info wait).
+
+### Step 5e - Problem / Fix (live)
+- **Problem (build #38, first live run):** the dev part was perfect (1.0.13
+  published, Image Updater commit 95e2ed4 at 252 s, app-dev on 1.0.13 at
+  295 s, smoke test PASS, spec.info 8506786 "SUCCESS: 1.0.13 live", done at
+  343 s). At 348 s "Promote to staging" failed: "gate: app-dev does not run
+  1.0.13 (live, Synced + Healthy)". Right after the build app-dev showed
+  Synced/Progressing for ~10 s, then Healthy. Cause: `argocd.sh running` read
+  the app ONCE. Right after a rollout the frontend HPA has no metrics yet and
+  ArgoCD reports the app Progressing (up to ~2 min, known from Group 4 - why
+  the demos use wait_synced_healthy), and the Record-in-Git commit had just
+  changed the Application. The failure message did not say which state it saw.
+  **Evidence kept:** a failed gate promotes nothing - no commit, staging and
+  prod stayed 1.0.11, Slack/description "Nothing to roll back", build FAILURE;
+  the polling build #39 for the bot commits was NOT_BUILT.
+  **Fix:** `running <app> <version> [180]` polls every 5 s until Synced +
+  Healthy + no operation Running + only <version>; prints the state every
+  ~15 s; on timeout the verdict has the exact last state (sync, health,
+  operation, images, every not-Healthy resource with its health message). A
+  wrong version fails at once: Synced, no operation running and <version> not
+  among the images means the cluster already matches Git and Git does not
+  have it (during a rollout <version> is among the images, and OutOfSync
+  means Git may still bring it - both wait). The verdict is written to
+  STATE_FILE; the Jenkinsfile puts it into the failure reason, so the build
+  description and Slack say why. validate.sh tests it with a fake argocd
+  (Progressing -> Healthy passes, rollout waits, wrong version fails in 1
+  read, stays Progressing fails at the timeout with the state); self-test: a
+  single-shot gate fails the test with exactly the #38 message.
+- **Other single reads in the promotion path, checked:** `deploy` (also used
+  by the restore) and `wait-info` already poll; deploy's PASS needs the
+  Deployments Healthy, not the app health, so the HPA does not block it. The
+  Git gate in `gitops.sh promote` reads main after this build's own record
+  commit was pushed (no race). The demos' "After" checks waited only 60 s for
+  Synced/Healthy - now 150 s (jenkins-promote.sh, jenkins-promote-fail.sh).
+- **Problem (cosmetic):** the demos' progress output showed many ">>>" lines
+  twice, once with a trailing "'" - the "set -x" trace line `+ echo '>>> ...'`
+  of the sh steps. **Fix:** follow_build drops trace lines ("+ ", "++ ").
 
 ### Step 5e - Problem / Fix (offline)
 - **Problem (from 5d live):** envs-status.sh stopped without a summary when
@@ -1717,13 +1756,14 @@ Step 5d - app chart for three environments, app-staging + app-prod:
 - [x] Committed as 6dd219e
 
 Step 5e - promotion dev -> staging -> prod by the pipeline:
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (70 PASS, incl. section 11)
-- [ ] WSL: before: Vault unsealed, `bash scripts/demo/envs-status.sh` PASS; note the versions of dev/staging/prod
-- [ ] WSL: push; the polling build for this commit is NOT_BUILT ([skip ci]); Application jenkins Synced on the new commit; ConfigMap jenkins-casc has PROMOTE_TO_PROD
-- [ ] WSL: `kubectl -n cicd rollout restart statefulset/jenkins` + rollout status; `bash scripts/demo/jenkins-status.sh` → PASS (4 parameters with defaults, Jenkinsfile lint OK)
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh` → RESULT: PASS (build SUCCESS; dev, staging, prod on the new version; spec.info of app-staging/app-prod; promotion commits by jenkins-gitops-galaxy with [skip ci]; no build started by them); Slack SUCCESS "live on dev, staging, prod"
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --no-prod` → PASS (prod unchanged, "[Promote to prod] skipped: PROMOTE_TO_PROD=false")
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <the --no-prod version>` → PASS (no build stages; prod gets it)
+- [x] WSL: 5e pushed; `git pull` → main has 95e2ed4 (Image Updater 1.0.13) and 8506786 (Jenkins spec.info)
+- [x] Run #1 `bash scripts/demo/jenkins-promote.sh` (build #38): dev part OK (1.0.13 live, 343 s); "Promote to staging" REFUSED by the single-read gate (app-dev Progressing) - nothing committed, staging/prod 1.0.11, build FAILURE; build #39 NOT_BUILT (loop guard). See Step 5e Problem / Fix (live)
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (72 PASS, incl. the gate tests)
+- [ ] WSL: push the fix (Jenkinsfile + ci/ are read per build - no Jenkins restart)
+- [ ] WSL: `bash scripts/demo/jenkins-status.sh` → PASS incl. the 4 parameters with defaults (if one is missing: restart Jenkins - JCasC)
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version 1.0.13` → PASS (no build stages; gate waits if app-dev is Progressing; staging + prod 1.0.13; spec.info; [skip ci] commits; no build started); Slack SUCCESS
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --no-prod` → PASS (new version on dev + staging; prod 1.0.13; "[Promote to prod] skipped: PROMOTE_TO_PROD=false")
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <that version>` → PASS (prod gets it)
 - [ ] WSL: `bash scripts/demo/jenkins-promote-fail.sh` → PASS (build FAILURE; DEMO line; staging rolled back; prod untouched; version not in ignoreTags); Slack "DEMO (DEMO_FAIL_STAGING) - :warning: Stage "Promote to staging" failed ..."
 - [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <the version dev runs>` → PASS (all three level again)
 - [ ] Jenkins UI: Build with Parameters, PROMOTE_VERSION=1.0.1 → FAILURE in Prepare ("refused"), Slack PROMOTE_BLOCKED, no new commit on main

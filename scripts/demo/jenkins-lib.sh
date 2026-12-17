@@ -103,7 +103,11 @@ follow_build() {
     headers="$JENKINS_TMP/headers"
     : > "$headers"
     jget "$JOB_PATH/$n/logText/progressiveText?start=$offset" -D "$headers" > "$JENKINS_TMP/chunk" || true
+    # The sh steps run with "set -x": each 'echo ">>> ..."' also appears as
+    # its trace line "+ echo '>>> ...'" (same text plus a trailing quote).
+    # Only the printed line is shown - trace lines ("+ ", "++ ") are dropped.
     sed 's/\x1b\[[0-9;]*m//g' "$JENKINS_TMP/chunk" \
+      | { grep -Ev '^(\[[^]]*\] )?\++ ' || true; } \
       | { grep -E '>>> |(^|\] )\s*(PASS|FAIL|TIMEOUT)|Finished: ' || true; } \
       | sed -E 's/^.*(>>> )/\1/' \
       | while IFS= read -r line; do printf '  %4d s  %s\n' $((SECONDS - start)) "$line" >&2; done

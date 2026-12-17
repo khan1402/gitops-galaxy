@@ -87,8 +87,10 @@ verify "the log has '[Promote to staging] ROLLBACK 3/3 SUCCEEDED'" grep -q "Prom
 verify "stage 'Promote to prod' did not run (skipped)" grep -q 'Stage "Promote to prod" skipped' <<<"$log"
 
 step "After: the three environments"
+# 150 s, not 60: right after a rollout the frontend HPA has no metrics yet and
+# ArgoCD shows the app Progressing for up to ~2 min (Group 4; build #38).
 for e in dev staging prod; do
-  state="$(wait_synced_healthy "app-$e")"
+  state="$(wait_synced_healthy "app-$e" 150)"
   verify "app-$e is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 done
 show_environments

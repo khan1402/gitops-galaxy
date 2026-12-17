@@ -78,8 +78,10 @@ verify "build #$n result SUCCESS (got $result)" test "$result" = "SUCCESS"
 is_semver "$version" || { check 1 "version from the build name ('$version')"; finish; }
 
 step "After: the three environments"
+# 150 s, not 60: right after a rollout the frontend HPA has no metrics yet and
+# ArgoCD shows the app Progressing for up to ~2 min (Group 4; build #38).
 for e in dev staging prod; do
-  state="$(wait_synced_healthy "app-$e")"
+  state="$(wait_synced_healthy "app-$e" 150)"
   verify "app-$e is Synced/Healthy ($state)" test "$state" = "Synced/Healthy"
 done
 show_environments

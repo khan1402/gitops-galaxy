@@ -28,7 +28,7 @@
 //                       the root app applies it - the pipeline manages the Application
 //  9. Promote to staging  only a version that PASSED dev (step 5e, promote()):
 // 10. Promote to prod     only one that passed staging; skipped with PROMOTE_TO_PROD=false
-//       gate (live source app runs X.Y.Z) -> Git commit of values-<env>-images.yaml
+//       gate (live source app runs X.Y.Z; waits for Healthy) -> Git commit of values-<env>-images.yaml
 //       (ci/gitops.sh promote: refuses unless the source passed X.Y.Z on main) ->
 //       refresh root -> ArgoCD sync app-<env> -> wait Synced/Healthy/X.Y.Z ->
 //       health check through the <env> Ingress -> spec.info of app-<env>
@@ -751,6 +751,7 @@ def promotionAllowed(String target) {
 
 // promote(target): one environment, staging (from dev) or prod (from staging).
 //   1. gate (live): the source Application runs VERSION, Synced + Healthy
+//      (waits up to 180 s for a rollout to settle; a wrong version fails at once)
 //   2. Git: both tags in values-<target>-images.yaml = VERSION + spec.info
 //      "PROMOTING" (ci/gitops.sh promote - refuses unless the source passed
 //      VERSION on main); it prints the version the target had before
@@ -769,9 +770,20 @@ def promote(String target) {
              "SMOKE_HOST=app-${target}.${env.APP_DOMAIN}"]) {
         echo ">>> [${stage}] ${env.VERSION}: ${source} -> ${target}"
 
-        env.PROMOTE_STEP = "gate: app-${source} does not run ${env.VERSION} (live, Synced + Healthy)"
-        argocd('bash ci/argocd.sh running "$SOURCE_APP" "$VERSION"')
-        echo ">>> [${stage}] 1/6 gate: app-${source} runs ${env.VERSION}, Synced + Healthy"
+        // Waits up to 180 s: right after its rollout (and the spec.info commit)
+        // the source app is Progressing for a while (HPA without metrics) -
+        // build #38. The script's verdict line (the exact last state) becomes
+        // the failure reason, so the description and Slack say WHY.
+        env.PROMOTE_STEP = "gate: app-${source} not checked"
+        try {
+            argocd('rm -f .promote-gate.txt; STATE_FILE=.promote-gate.txt bash ci/argocd.sh running "$SOURCE_APP" "$VERSION" 180')
+        } catch (err) {
+            String state = fileExists('.promote-gate.txt') ? readFile('.promote-gate.txt').trim() : ''
+            String why = state ?: "the gate script failed (${err.getMessage()})"
+            env.PROMOTE_STEP = "gate refused: ${why}"
+            throw err
+        }
+        echo ">>> [${stage}] 1/6 gate: ${readFile('.promote-gate.txt').trim()}"
 
         env.PROMOTE_STEP = "the Git commit of values-${target}-images.yaml failed or was refused"
         env.RESULT_TEXT = "PROMOTING: ${env.VERSION} from ${source} (build #${env.BUILD_NUMBER})"

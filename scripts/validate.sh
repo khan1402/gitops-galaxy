@@ -1314,6 +1314,71 @@ PY
 try "ci/gitops.sh promote/restore: refuses a version dev (or staging) did not pass, writes only the env's 2 files, header kept, both tags, [skip ci], bot author, restore = the file before" \
   promote_cases
 
+# ci/argocd.sh running (the promotion gate) with a fake argocd CLI that answers
+# "argocd app get" with a list of states, one per call (the last one repeats).
+# running_cases [argocd.sh]: the script path is an argument for the self-test.
+running_cases() (
+  local as="${1:-ci/argocd.sh}" d="$TMP/fake-argocd" out rc t0
+  rm -rf "$d"; mkdir -p "$d/bin"
+  cat > "$d/bin/argocd" <<'SH'
+#!/bin/sh
+n=$(cat "$FAKE_DIR/calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE_DIR/calls"
+f="$FAKE_DIR/state-$n.json"; [ -f "$f" ] || f="$(ls "$FAKE_DIR"/state-*.json | sort -V | tail -n 1)"
+cat "$f"
+SH
+  chmod 755 "$d/bin/argocd"
+  # app_state <n> <health> <images "a,b"> [hpa health]
+  app_state() {
+    python3 - "$d/state-$1.json" "$2" "$3" "${4:-Healthy}" <<'PY'
+import json, sys
+out, health, images, hpa = sys.argv[1:5]
+res = [{"kind": "Deployment", "name": "gitops-galaxy-frontend", "health": {"status": "Healthy"}},
+       {"kind": "HorizontalPodAutoscaler", "name": "gitops-galaxy-frontend",
+        "health": {"status": hpa, **({"message": "failed to get cpu utilization: missing request"} if hpa != "Healthy" else {})}}]
+json.dump({"status": {"sync": {"status": "Synced"}, "health": {"status": health},
+                      "operationState": {"phase": "Succeeded"},
+                      "summary": {"images": [f"zeek14/galaxy-{c}:{v}" for v in images.split(",") for c in ("backend", "frontend")]},
+                      "resources": res}}, open(out, "w"))
+PY
+  }
+  export FAKE_DIR="$d" PATH="$d/bin:$PATH" ARGOCD_SERVER=fake ARGOCD_AUTH_TOKEN=fake \
+         IMAGE_REPO_PREFIX=zeek14/galaxy JQ=jq RUNNING_POLL_SECONDS=0.2 STATE_FILE="$d/state.txt"
+  # 1. Progressing (HPA without metrics) for 3 reads, then Healthy: PASS.
+  rm -f "$d"/state-*.json "$d/calls"
+  app_state 1 Progressing 1.0.13 Progressing; app_state 2 Progressing 1.0.13 Progressing
+  app_state 3 Progressing 1.0.13 Progressing; app_state 4 Healthy 1.0.13
+  bash "$as" running app-dev 1.0.13 10 >"$d/out.txt" 2>&1 || { echo "    Progressing -> Healthy: should pass"; sed 's/^/      /' "$d/out.txt"; return 1; }
+  [[ "$(cat "$d/calls")" -ge 4 ]] || { echo "    passed without waiting for Healthy"; return 1; }
+  # 2. Wrong version, Synced: fails at once (1 read), the state says why.
+  rm -f "$d"/state-*.json "$d/calls" "$d/state.txt"; app_state 1 Healthy 1.0.12
+  t0=$SECONDS; rc=0; bash "$as" running app-dev 1.0.13 20 >"$d/out.txt" 2>&1 || rc=$?
+  [[ "$rc" -eq 1 && $((SECONDS - t0)) -le 2 && "$(cat "$d/calls")" -eq 1 ]] || { echo "    wrong version: rc $rc, $((SECONDS - t0)) s, $(cat "$d/calls") reads (want rc 1, fast, 1 read)"; return 1; }
+  grep -q "app-dev runs 1.0.12, not 1.0.13" "$d/state.txt" || { echo "    wrong version: state file: $(cat "$d/state.txt" 2>/dev/null)"; return 1; }
+  # 3. During a rollout (old + new images) it waits, it does not refuse.
+  rm -f "$d"/state-*.json "$d/calls"; app_state 1 Progressing 1.0.12,1.0.13 Progressing; app_state 2 Healthy 1.0.13
+  bash "$as" running app-dev 1.0.13 10 >/dev/null 2>&1 || { echo "    rollout (both versions) -> Healthy: should pass"; return 1; }
+  # 4. Stays Progressing: fails at the timeout, with the exact state.
+  rm -f "$d"/state-*.json "$d/calls" "$d/state.txt"; app_state 1 Progressing 1.0.13 Progressing
+  t0=$SECONDS; rc=0; bash "$as" running app-dev 1.0.13 2 >"$d/out.txt" 2>&1 || rc=$?
+  [[ "$rc" -eq 1 && $((SECONDS - t0)) -ge 2 ]] || { echo "    stays Progressing: rc $rc after $((SECONDS - t0)) s (want 1 after the 2 s timeout)"; return 1; }
+  out="$(cat "$d/state.txt" 2>/dev/null)"
+  [[ "$out" == "app-dev not Synced + Healthy on 1.0.13 after 2 s: sync=Synced health=Progressing operation=Succeeded images=1.0.13; not healthy: HorizontalPodAutoscaler/gitops-galaxy-frontend Progressing (failed to get cpu utilization: missing request)" ]] \
+    || { echo "    timeout state: '$out'"; return 1; }
+  grep -q "^REFUSED: $out" "$d/out.txt" || { echo "    the REFUSED line is not printed"; return 1; }
+)
+running_mutation() {
+  local m="$TMP/mut-argocd"
+  mkdir -p "$m"
+  # The old single-shot gate: one read, no waiting.
+  # shellcheck disable=SC2016  # literal text of ci/argocd.sh
+  sed 's/local app="$1" version="$2" timeout="${3:-180}"/local app="$1" version="$2" timeout=0/' ci/argocd.sh > "$m/argocd.sh"
+  grep -q 'timeout=0 start' "$m/argocd.sh" || { echo "    mutation not applied"; return 1; }
+  if running_cases "$m/argocd.sh" >/dev/null 2>&1; then echo "    not detected: single-shot gate"; return 1; fi
+}
+try "ci/argocd.sh running (promotion gate, fake argocd): waits Progressing -> Healthy, waits during a rollout, wrong version fails at once, timeout reports the exact state" \
+  running_cases
+try "self-test: that check FAILS for a single-shot gate (no waiting - build #38)" running_mutation
+
 # Self-tests: a changed copy of ci/gitops.sh must make promote_cases FAIL.
 # (The patterns below are literal text of ci/gitops.sh - no shell expansion meant.)
 # shellcheck disable=SC2016

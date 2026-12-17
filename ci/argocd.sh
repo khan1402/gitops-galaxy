@@ -6,8 +6,9 @@
 #   bash ci/argocd.sh whoami                           check the token: logged in as "ci"
 #   bash ci/argocd.sh refresh <app>                    ask ArgoCD to read Git now
 #   bash ci/argocd.sh deploy <app> <version> <sec>     refresh, sync, wait until <version> runs
-#   bash ci/argocd.sh running <app> <version>         promotion gate: the LIVE app is Synced +
-#                                                      Healthy and its pods run only <version>
+#   bash ci/argocd.sh running <app> <version> [sec]   promotion gate: wait (default 180 s) until the
+#                                                      LIVE app is Synced + Healthy on only <version>;
+#                                                      a wrong version fails at once
 #   bash ci/argocd.sh wait-info <app> <name> <value> <sec>
 #                                                      wait until spec.info shows the value
 #   bash ci/argocd.sh wait-ignored <version> <sec>     rollback: wait until the LIVE
@@ -130,23 +131,61 @@ deploy() {
   return 1
 }
 
-# running <app> <version> - the promotion gate (Jenkinsfile, promote()): a
-# version enters staging/prod only from an environment that RUNS it now:
-# sync Synced, health Healthy, and the app's pods run only <prefix>-*:<version>.
-# One read, no waiting: the source environment was checked a moment earlier.
+# running <app> <version> [seconds] - the promotion gate (Jenkinsfile,
+# promote()): a version enters staging/prod only from an environment that
+# RUNS it: sync Synced, health Healthy, no sync operation Running, and the
+# app's pods run only <prefix>-*:<version>.
+# It WAITS (poll every 5 s, default max 180 s): right after a rollout the
+# frontend HPA has no metrics yet and ArgoCD reports the app Progressing for
+# up to ~2 min (docs/build-log.md, Group 4), and the pipeline's own spec.info
+# commit has just changed the Application (build #38: refused 5 s after dev
+# passed). A WRONG version fails at once instead: when the app is Synced, no
+# operation runs and <version> is not among its images, the cluster already
+# matches Git and Git does not have <version> - waiting cannot change that.
+# While <version> is among the images (rollout) or the app is OutOfSync, it waits.
+# STATE_FILE (optional): the verdict line is also written there, so the
+# Jenkinsfile can put the exact state into the failure reason / Slack.
+RUNNING_POLL="${RUNNING_POLL_SECONDS:-5}"
 running() {
-  local app="$1" version="$2" sync health images
-  # shellcheck disable=SC2016  # $p is a jq variable, not a shell variable
-  IFS='|' read -r sync health images <<<"$(argocd app get "$app" -o json | "$JQ" -r --arg p "$IMAGE_REPO_PREFIX-" '
-    [ .status.sync.status, .status.health.status,
-      ([.status.summary.images[]? | select(startswith($p)) | sub("^.*:"; "")] | unique | join(","))
-    ] | map(tostring) | join("|")')"
-  echo "  $app: sync=$sync health=$health images=${images:-none}"
-  if [[ "$sync" == "Synced" && "$health" == "Healthy" && "$images" == "$version" ]]; then
-    echo "PASS: $app runs $version (Synced, Healthy)"
-    return 0
-  fi
-  echo "REFUSED: $app does not run $version as Synced + Healthy - it is not promoted"
+  local app="$1" version="$2" timeout="${3:-180}" start=$SECONDS printed=-100 json sync health phase images bad state verdict
+  while true; do
+    if json="$(argocd app get "$app" -o json 2>&1)"; then
+      # One line: sync|health|operation|images|not-healthy resources (with their health message)
+      # shellcheck disable=SC2016  # $p is a jq variable, not a shell variable
+      IFS='|' read -r sync health phase images bad <<<"$("$JQ" -r --arg p "$IMAGE_REPO_PREFIX-" '
+        [ .status.sync.status, .status.health.status, (.status.operationState.phase // "none"),
+          ([.status.summary.images[]? | select(startswith($p)) | sub("^.*:"; "")] | unique | join(",")),
+          ([.status.resources[]? | select(.health != null and .health.status != "Healthy")
+            | "\(.kind)/\(.name) \(.health.status)" + (if .health.message then " (\(.health.message))" else "" end)]
+           | join("; "))
+        ] | map(tostring | gsub("[|\n]"; " ")) | join("|")' <<<"$json")"
+      state="sync=$sync health=$health operation=$phase images=${images:-none}${bad:+; not healthy: $bad}"
+    else
+      sync="" phase="" images=""
+      state="argocd app get $app failed: $(tail -n 1 <<<"$json")"
+    fi
+    if [[ "$sync" == "Synced" && "$health" == "Healthy" && "$phase" != "Running" && "$images" == "$version" ]]; then
+      verdict="$app runs $version (Synced, Healthy) after $((SECONDS - start)) s"
+      echo "PASS: $verdict"
+      [[ -n "${STATE_FILE:-}" ]] && echo "$verdict" > "$STATE_FILE"
+      return 0
+    fi
+    if [[ "$sync" == "Synced" && "$phase" != "Running" && -n "$images" && ",$images," != *",$version,"* ]]; then
+      verdict="$app runs $images, not $version (Synced with Git, so it will not change without a new commit): $state"
+      break
+    fi
+    if (( SECONDS - start >= timeout )); then
+      verdict="$app not Synced + Healthy on $version after $timeout s: $state"
+      break
+    fi
+    if (( SECONDS - printed >= 15 )); then
+      printf '  %3d s  %s: %s - waiting (max %d s)\n' $((SECONDS - start)) "$app" "$state" "$timeout"
+      printed=$SECONDS
+    fi
+    sleep "$RUNNING_POLL"
+  done
+  echo "REFUSED: $verdict"
+  [[ -n "${STATE_FILE:-}" ]] && echo "$verdict" > "$STATE_FILE"
   return 1
 }
 
@@ -214,8 +253,8 @@ case "$cmd" in
   whoami)    whoami ;;
   refresh)   refresh "${1:?app}" ;;
   deploy)    deploy "${1:?app}" "${2:?version}" "${3:?seconds}" ;;
-  running)   running "${1:?app}" "${2:?version}" ;;
+  running)   running "${1:?app}" "${2:?version}" "${3:-180}" ;;
   wait-info) wait_info "${1:?app}" "${2:?name}" "${3:?value}" "${4:?seconds}" ;;
   wait-ignored) wait_ignored "${1:?version}" "${2:?seconds}" ;;
-  *) echo "usage: argocd.sh whoami|refresh <app>|deploy <app> <version> <sec>|running <app> <version>|wait-info <app> <name> <value> <sec>|wait-ignored <version> <sec>"; exit 2 ;;
+  *) echo "usage: argocd.sh whoami|refresh <app>|deploy <app> <version> <sec>|running <app> <version> [sec]|wait-info <app> <name> <value> <sec>|wait-ignored <version> <sec>"; exit 2 ;;
 esac
