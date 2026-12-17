@@ -46,6 +46,9 @@
 #      against a local throw-away Vault and a fake cluster (prod refused
 #      without --yes, the whole chain, old password refused, nothing leaked,
 #      stdin only); self-test with a copy that leaks the password
+#  13. Documentation (Group 6): every repository path and script name in
+#      README.md and docs/review-runbook.md exists; self-test with a copy
+#      that names a missing script
 # Needs network access to download schemas and the pinned charts (read only).
 # Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform;
 # vault; groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
@@ -1718,6 +1721,61 @@ if command -v vault >/dev/null; then
 else
   skip "secret-rotation.sh checks: vault CLI not installed (bash scripts/install-tools.sh)"
 fi
+
+# --- 13. Paths named in the README and the review runbook (Group 6) ----------------------------
+section "13. Documentation: every path and script named in README.md and docs/review-runbook.md exists"
+# doc_paths_exist <file>...: every repository path in the text (argocd/...,
+# charts/..., ci/..., database/..., docs/..., external-secrets/..., infra/...,
+# manifests/..., scripts/..., security/..., vault/..., app/...; globs such as
+# argocd/apps/app-*.yaml allowed) must match a file or folder, and every bare
+# script name (xyz.sh) must be a file in the repository. Skipped: a path that
+# runs into a placeholder ("values-<env>.yaml") and gitignored files
+# (security/secrets/secrets.env exists only on the laptop).
+doc_paths_exist() {
+  python3 - "$@" <<'PY2'
+import glob, os, re, subprocess, sys
+TOP = r"(?:argocd|charts|ci|database|docs|external-secrets|infra|manifests|scripts|security|vault|app)/"
+path_re = re.compile(r"(?<![\w./~-])(" + TOP + r"[\w./*-]*)")
+sh_re = re.compile(r"(?<![\w./~*-])([\w-]+\.sh)\b")
+tracked = subprocess.run(["git", "ls-files"], capture_output=True, text=True, check=True).stdout.split()
+script_names = {os.path.basename(f) for f in tracked if f.endswith(".sh")}
+def ignored(path):
+    return subprocess.run(["git", "check-ignore", "-q", path]).returncode == 0
+bad = []
+checked = 0
+for doc in sys.argv[1:]:
+    text = open(doc).read()
+    for m in path_re.finditer(text):
+        path = m.group(1).rstrip(".,:")
+        if text[m.end():m.end() + 1] == "<" or ignored(path):
+            continue
+        checked += 1
+        if not glob.glob(path):
+            bad.append(f"{doc}: {path}")
+    for m in sh_re.finditer(text):
+        checked += 1
+        if m.group(1) not in script_names:
+            bad.append(f"{doc}: script {m.group(1)}")
+for b in sorted(set(bad)):
+    print(f"    missing: {b}")
+print(f"    {checked} references checked")
+sys.exit(1 if bad else 0)
+PY2
+}
+# Self-test: a copy of the README that names a script that does not exist must FAIL.
+doc_paths_mutation() {
+  local m="$TMP/README-mut.md"
+  # shellcheck disable=SC2016  # literal Markdown text, nothing to expand
+  { cat README.md; echo 'Run `bash scripts/demo/no-such-demo.sh` and see charts/gitops-galaxy/values-qa.yaml.'; } > "$m"
+  if doc_paths_exist "$m" > "$TMP/doc-mut.log" 2>&1; then
+    echo "    not detected: a missing script passed the check"; return 1
+  fi
+  if ! grep -q 'no-such-demo.sh' "$TMP/doc-mut.log" || ! grep -q 'values-qa.yaml' "$TMP/doc-mut.log"; then
+    echo "    the check did not name both missing paths"; return 1
+  fi
+}
+try "README.md and docs/review-runbook.md name only paths and scripts that exist" doc_paths_exist README.md docs/review-runbook.md
+try "self-test: that check FAILS for a copy that names a missing script and values file" doc_paths_mutation
 
 section "Summary"
 printf '  %s\n' "${RESULTS[@]}"

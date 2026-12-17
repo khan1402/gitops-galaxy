@@ -1684,6 +1684,10 @@ before the next; a VM snapshot is taken between steps):
 - **Time target 180 s, not 60 s:** the kubelet updates a Secret volume on
   its own sync (about 60-90 s) and this cannot be forced. The header says so
   and the measured times go into the checklist below.
+- **Review: staging with force-sync** (decided after the live runs). It was
+  the fastest run (48 s; dev 74 s, staging --no-force 81 s). The ESO and
+  operator steps take 1-6 s with force-sync; the kubelet sync of the file in
+  the pod (39-72 s measured) is the main variable.
 - **prod is refused without `--yes`**, checked before any tool or cluster is
   contacted. A refused run changes nothing.
 - **Going back:** a rotation is always forward; running the demo again
@@ -1698,6 +1702,34 @@ before the next; a VM snapshot is taken between steps):
   (stdin) and keeps the other keys. **Fix:** checked on a throw-away
   dev-mode Vault 2.2.2 (48 characters stored, no newline, username kept,
   version 1 -> 2); validate.sh section 12 now checks it on every run.
+
+## Group 6 - Documentation and review preparation
+
+### Step 6a - Did
+- README.md (repo root) written for the reviewer: overview with the pinned
+  versions, architecture (Mermaid), repository layout, requirement table
+  (wording and order of docs/task/project-description.md, with the demo per
+  requirement), setup from zero, after every VM boot, daily operations,
+  security notes, validation, troubleshooting (from this log).
+- docs/review-runbook.md: T-30 checklist, a timed demo order (38 min) in an
+  order where each demo leaves the next one's start state, fallbacks, a Q&A
+  cheat sheet, and a reset section.
+- scripts/validate.sh section 13: every `scripts/...` path named in
+  README.md and docs/review-runbook.md must exist; self-test with a copy
+  that names a missing script.
+
+### Step 6a - Decisions
+- **The long pipeline build runs in a second terminal** while the Helm,
+  database, RBAC and Vault demos run in the first one: those demos touch only
+  the namespaces helm-demo, database and vault, never app-dev/staging/prod.
+- **Demo order follows the state each demo leaves:** jenkins-run.sh
+  (all three on the new version N) -> image-updater-patch.sh (dev on N+1,
+  staging BEHIND dev) -> secret-rotation.sh (needs no rollout running: it
+  checks the pods of all environments) -> jenkins-promote-fail.sh --version
+  N+1 (needs staging behind dev) -> jenkins-rollback.sh (dev only).
+- **Promotion success is shown by the normal build** (PROMOTE_TO_PROD
+  defaults to true, so jenkins-run.sh promotes dev -> staging -> prod);
+  jenkins-promote.sh --version is the reset and a spare demo.
 
 ## Review runbook notes
 Collected for the final README.
@@ -1868,20 +1900,28 @@ Step 5e - promotion dev -> staging -> prod by the pipeline:
 - [x] WSL: `bash scripts/demo/jenkins-promote.sh --no-prod` (build #43) → PASS: 1.0.14 on dev + staging, "[Promote to prod] skipped: PROMOTE_TO_PROD=false", prod stayed 1.0.13 (spec.info unchanged); #44 NOT_BUILT
 - [x] WSL: `bash scripts/demo/jenkins-promote-fail.sh` (build #45) → PASS: 1.0.15 passed dev; DEMO line; staging health check failed on purpose; ROLLBACK of app-staging to 1.0.14 (restore commit b276a75) passed the real health check; "Promote to prod" skipped; build FAILURE; dev keeps 1.0.15, not in ignoreTags; prod untouched on 1.0.13
 - [x] WSL: `bash scripts/demo/jenkins-promote.sh --version 1.0.15` (build #47) → PASS: all three environments on 1.0.15; #48 NOT_BUILT
-- [ ] Jenkins UI: Build with Parameters, PROMOTE_VERSION=1.0.1 → FAILURE in Prepare ("refused"), Slack PROMOTE_BLOCKED, no new commit on main - result: (pending)
+- [x] Jenkins UI: Build with Parameters, PROMOTE_VERSION=1.0.1 (build #52) → FAILURE in Prepare: "ERROR: PROMOTE_VERSION refused: app-dev runs 1.0.15 (values-dev-images.yaml on main), not 1.0.1 - only the version dev runs can be promoted"; Slack PROMOTE_BLOCKED; no commit (main stayed at f33c365)
 - [x] WSL: regression `bash scripts/demo/jenkins-rollback.sh` (build #49) → PASS: broken 1.0.16, rollback 1/2 a28ed86 + 2/2 211d583, app-dev back on 1.0.15, staging/prod unchanged; `envs-status.sh` → PASS (36)
 - [x] WSL: argocd-status.sh, image-updater-status.sh, jenkins-status.sh (incl. the 4 parameters) → PASS
 - [x] Proxmox: VM snapshot `group5e-done`
 - [x] Committed as b83e1c1 (5e) + ade3f23 (gate fix)
 
 Step 5f - password rotation through Vault (one demo):
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (75 PASS, incl. the 2 rotation checks of section 12)
-- [ ] WSL: push (only scripts and docs - no Jenkins restart, no ArgoCD change)
-- [ ] WSL: `bash scripts/demo/secret-rotation.sh prod` → REFUSED, exit 1, nothing contacted
-- [ ] WSL: `bash scripts/demo/envs-status.sh` → PASS (start state)
-- [ ] WSL: `bash scripts/demo/secret-rotation.sh` (staging) → PASS; measured: Secrets __ s, PostgreSQL role __ s, file in pod __ s, total __ s
-- [ ] WSL: `bash scripts/demo/secret-rotation.sh dev` → PASS; measured: Secrets __ s, role __ s, file __ s, total __ s
-- [ ] WSL: `bash scripts/demo/secret-rotation.sh staging --no-force` → PASS; ESO found the change by itself after __ s (refreshInterval 1m), total __ s
-- [ ] WSL: afterwards `envs-status.sh`, `db-secrets.sh`, `argocd-status.sh` → PASS (all consistent with the new passwords; the force-sync annotation leaves the Applications Synced)
-- [ ] Proxmox: VM snapshot `group5f-done`
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (75 PASS, incl. the 2 rotation checks of section 12)
+- [x] WSL: pushed as f33c365 (only scripts and docs - no Jenkins restart, no ArgoCD change)
+- [x] WSL: `bash scripts/demo/secret-rotation.sh prod` → REFUSED, exit 1, nothing changed
+- [x] WSL: `bash scripts/demo/envs-status.sh` → PASS (start state)
+- [x] WSL: `bash scripts/demo/secret-rotation.sh` (staging, force-sync) → 12 PASS; measured: Secrets 1 s / 1 s, PostgreSQL role 5 s, file in pod 39 s, total 48 s
+- [x] WSL: `bash scripts/demo/secret-rotation.sh dev` (force-sync) → 12 PASS; measured: Secrets 1 s / 1 s, PostgreSQL role 6 s, file in pod 64 s, total 74 s
+- [x] WSL: `bash scripts/demo/secret-rotation.sh staging --no-force` → 12 PASS; measured: Secrets 45 s / 45 s (ESO found the change by itself, refreshInterval 1m), PostgreSQL role 45 s, file in pod 72 s, total 81 s
+- [x] Every run: old password refused, no pod restarted (same UIDs and restart counts), the other environments' hashes unchanged
+- [x] WSL: afterwards `envs-status.sh`, `db-secrets.sh`, `argocd-status.sh` → PASS
+- [x] Proxmox: VM snapshot `group5f-done`
+- [x] Committed as f33c365
+
+### Group 6
+Step 6a - README, review runbook, path check:
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (77 PASS, incl. section 13)
+- [ ] WSL: read README.md and docs/review-runbook.md on Gitea (Mermaid diagram renders, links work)
+- [ ] WSL: dry run of docs/review-runbook.md against the clock; note the real minutes per row
 - [ ] Committed as ...
