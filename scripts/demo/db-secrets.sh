@@ -50,12 +50,15 @@ ENVIRONMENTS=(dev staging prod)
 TCP_HOST=127.0.0.1        # see the header: TCP inside the PostgreSQL pod
 
 primary="$(kubectl get cluster "$CLUSTER" -n "$NS" -o jsonpath='{.status.currentPrimary}' 2>/dev/null || true)"
-[[ -n "$primary" ]] || { echo "ERROR: cluster $CLUSTER not found in namespace $NS"; exit 1; }
+# Every lookup below that fails is recorded as a FAIL; the demo always
+# reaches its summary.
+verify "PostgreSQL cluster $NS/$CLUSTER found (primary: ${primary:-none})" test -n "$primary"
 
 indent() { sed 's/^/    /'; }
 
 # admin_sql <database> <statement>: run SQL as the local postgres user (socket, peer).
 admin_sql() {
+  [[ -n "$primary" ]] || return 1
   kubectl exec -n "$NS" "$primary" -c postgres -- \
     psql -X -q -v ON_ERROR_STOP=1 -t -A -F '|' -d "$1" -c "$2"
 }
@@ -65,7 +68,9 @@ admin_sql() {
 # code. The password travels only through the pipe (stdin of kubectl exec).
 login() {
   local user
-  user="$(kubectl get secret "$1" -n "$NS" -o jsonpath='{.data.username}' | base64 -d)"
+  user="$(kubectl get secret "$1" -n "$NS" -o jsonpath='{.data.username}' 2>/dev/null | base64 -d)" \
+    || { echo "Secret $NS/$1 not found"; return 1; }
+  [[ -n "$primary" ]] || { echo "PostgreSQL cluster $NS/$CLUSTER not found"; return 1; }
   kubectl get secret "$1" -n "$NS" -o jsonpath='{.data.password}' | base64 -d \
     | kubectl exec -i -n "$NS" "$primary" -c postgres -- bash -c '
         IFS= read -r PGPASSWORD || true      # no newline at the end -> read returns 1, value is set
@@ -103,7 +108,7 @@ for env in "${ENVIRONMENTS[@]}"; do
 done
 
 step "Managed roles in the Cluster $CLUSTER (declared in Git, passwords from the Secrets)"
-cluster="$(kubectl get cluster "$CLUSTER" -n "$NS" -o json)"
+cluster="$(kubectl get cluster "$CLUSTER" -n "$NS" -o json 2>/dev/null || echo '{}')"
 jq '.status.managedRolesStatus | {byStatus, cannotReconcile}' <<<"$cluster"
 # role_reconciled <role> / none_unreconciled: read the Cluster status (JSON above).
 role_reconciled() { jq -e --arg r "$1" '.status.managedRolesStatus.byStatus.reconciled // [] | index($r) != null' <<<"$cluster" >/dev/null; }
@@ -119,14 +124,14 @@ done
 verify "no role in cannotReconcile" none_unreconciled
 echo "Role attributes in PostgreSQL (login, superuser, createdb, createrole):"
 attrs="$(admin_sql postgres "SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole FROM pg_roles
-                             WHERE rolname IN ('app_dev', 'app_staging', 'app_prod') ORDER BY rolname;")"
+                             WHERE rolname IN ('app_dev', 'app_staging', 'app_prod') ORDER BY rolname;")" || attrs="(query failed)"
 indent <<<"$attrs"
 verify "app_dev, app_staging, app_prod: login yes, superuser/createdb/createrole no" \
   test "$attrs" = $'app_dev|t|f|f|f\napp_prod|t|f|f|f\napp_staging|t|f|f|f'
 
 step "pg_hba as PostgreSQL loaded it (first matching line wins)"
 rules="$(admin_sql postgres "SELECT rule_number, type, array_to_string(database, ','), array_to_string(user_name, ','),
-                             auth_method, coalesce(error, '') FROM pg_hba_file_rules ORDER BY rule_number;")"
+                             auth_method, coalesce(error, '') FROM pg_hba_file_rules ORDER BY rule_number;")" || rules=""
 echo "    #|type|database|user|method|error"
 indent <<<"$rules"
 # Line numbers of: the last operator rule, the two project lines, the default line.
@@ -161,7 +166,7 @@ done
 step "Second barrier: CONNECT privilege (even if pg_hba allowed it)"
 priv="$(admin_sql postgres "SELECT has_database_privilege('app_staging', 'app_prod', 'CONNECT'),
                                    has_database_privilege('app_prod', 'app_staging', 'CONNECT'),
-                                   has_database_privilege('app_dev', 'app_prod', 'CONNECT');")"
+                                   has_database_privilege('app_dev', 'app_prod', 'CONNECT');")" || priv="(query failed)"
 echo "    CONNECT app_staging->app_prod, app_prod->app_staging, app_dev->app_prod: $priv"
 verify "no app role holds CONNECT on another environment's database" test "$priv" = "f|f|f"
 

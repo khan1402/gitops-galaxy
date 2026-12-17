@@ -1185,6 +1185,273 @@ else
   skip "environment checks: python3 with PyYAML not available"
 fi
 
+# --- 11. Promotion dev -> staging -> prod (step 5e) -----------------------------------------
+section "11. Promotion dev -> staging -> prod: ci/gitops.sh promote/restore, Jenkinsfile, demos"
+# promote_cases [gitops.sh]: ci/gitops.sh promote/restore against a throw-away
+# bare repository with a copy of the seven files it reads/writes. The script
+# path is an argument so the self-tests below can run a changed copy.
+# Runs in a subshell ( ... ): its exported test variables stay inside.
+promote_cases() (
+  local gs="${1:-ci/gitops.sh}" work="$TMP/promote-work" bare="$TMP/promote-bare.git" f out
+  rm -rf "$work" "$bare" "$TMP/promote-clone" "$TMP/promote-human"
+  for f in argocd/image-updater/app-dev.yaml argocd/apps/app-{dev,staging,prod}.yaml \
+           charts/gitops-galaxy/values-{dev,staging,prod}-images.yaml; do
+    mkdir -p "$work/$(dirname "$f")"; cp "$f" "$work/$f"
+  done
+  # Start: dev passed 2.0.1, staging and prod run 2.0.0.
+  setv() { sed -i "s/tag: \"[^\"]*\"/tag: \"$2\"/" "$work/charts/gitops-galaxy/values-$1-images.yaml"; }
+  setr() { python3 - "$work/argocd/apps/app-$1.yaml" "$2" <<'PY'
+import re, sys
+p, v = sys.argv[1], sys.argv[2]
+s, n = re.subn(r'(- name: Pipeline result\n\s+value: ).*', lambda m: m.group(1) + '"' + v + '"', open(p).read())
+assert n == 1
+open(p, "w").write(s)
+PY
+  }
+  setv dev 2.0.1; setv staging 2.0.0; setv prod 2.0.0
+  setr dev "SUCCESS: 2.0.1 live"; setr staging "SUCCESS: 2.0.0 live on staging"; setr prod "SUCCESS: 2.0.0 live on prod"
+  git -C "$work" init --quiet -b main
+  git -C "$work" -c user.name=test -c user.email=test@test add .
+  git -C "$work" -c user.name=test -c user.email=test@test commit --quiet -m "start"
+  git clone --quiet --bare "$work" "$bare"
+  export REPO_URL="file://$bare" GIT_USERNAME=unused GIT_PASSWORD=unused \
+         BOT_NAME=jenkins-gitops-galaxy BOT_EMAIL=jenkins@gitops-galaxy.local GITOPS_DIR="$TMP/promote-clone"
+  head_of() { git -C "$bare" rev-parse main; }
+  files_of() { git -C "$bare" show --name-only --format= main | sort | xargs; }
+  # promote_to <env> <version> [extra args]
+  promote_to() {
+    bash "$gs" promote --env "$1" --version "$2" --build "#7 version $2" \
+      --result "PROMOTING: $2 to $1" --message "ci(jenkins): promote $2 to $1 (build #7)"
+  }
+  [[ "$(bash "$gs" images staging)" == "2.0.0 2.0.0" ]] || { echo "    images staging"; return 1; }
+  [[ "$(bash "$gs" images)" == "2.0.1 2.0.1" ]] || { echo "    images (default dev)"; return 1; }
+  local start; start="$(head_of)"
+  # Refused: not the version dev runs / prod before staging / dev result not a pass.
+  if promote_to staging 2.0.9 >/dev/null 2>"$TMP/p-err.txt"; then echo "    2.0.9 (not in dev) must be refused"; return 1; fi
+  grep -q "REFUSED: 2.0.9 has not passed dev" "$TMP/p-err.txt" || { echo "    unclear refusal: $(cat "$TMP/p-err.txt")"; return 1; }
+  if promote_to prod 2.0.1 >/dev/null 2>"$TMP/p-err.txt"; then echo "    prod before staging must be refused"; return 1; fi
+  grep -q "REFUSED: 2.0.1 has not passed staging" "$TMP/p-err.txt" || { echo "    unclear refusal (prod): $(cat "$TMP/p-err.txt")"; return 1; }
+  if bash "$gs" promote --env dev --version 2.0.1 --build b --result r --message m >/dev/null 2>&1; then
+    echo "    promote --env dev must be refused (dev belongs to the Image Updater)"; return 1; fi
+  git clone --quiet "$bare" "$TMP/promote-human"
+  python3 - "$TMP/promote-human/argocd/apps/app-dev.yaml" <<'PY'
+import sys
+p = sys.argv[1]; s = open(p).read()
+assert '"SUCCESS: 2.0.1 live"' in s
+open(p, "w").write(s.replace('"SUCCESS: 2.0.1 live"', '"FAILED: 2.0.1 - rolling back"'))
+PY
+  git -C "$TMP/promote-human" -c user.name=test -c user.email=test@test commit --quiet -am "dev result: failed"
+  git -C "$TMP/promote-human" push --quiet origin HEAD:main
+  if promote_to staging 2.0.1 >/dev/null 2>"$TMP/p-err.txt"; then echo "    dev result FAILED must be refused"; return 1; fi
+  grep -q 'app-dev "Pipeline result" is' "$TMP/p-err.txt" || { echo "    unclear refusal (result): $(cat "$TMP/p-err.txt")"; return 1; }
+  git -C "$TMP/promote-human" -c user.name=test -c user.email=test@test revert --no-edit --quiet HEAD >/dev/null
+  git -C "$TMP/promote-human" push --quiet origin HEAD:main
+  [[ "$(git -C "$bare" log --format=%an main | grep -c jenkins-gitops-galaxy || true)" == 0 ]] \
+    || { echo "    a refused promotion wrote a commit"; return 1; }
+  # Promote 2.0.1 to staging: one commit, only staging's two files.
+  out="$(promote_to staging 2.0.1 2>/dev/null)" || { echo "    promote staging"; return 1; }
+  [[ "$out" == "2.0.0|$(git -C "$bare" rev-parse --short=7 main)" ]] || { echo "    promote staging output: '$out'"; return 1; }
+  [[ "$(files_of)" == "argocd/apps/app-staging.yaml charts/gitops-galaxy/values-staging-images.yaml" ]] \
+    || { echo "    promote staging touched: $(files_of)"; return 1; }
+  [[ "$(bash "$gs" images staging)" == "2.0.1 2.0.1" ]] || { echo "    staging tags"; return 1; }
+  [[ "$(bash "$gs" images prod)" == "2.0.0 2.0.0" && "$(bash "$gs" images)" == "2.0.1 2.0.1" ]] \
+    || { echo "    dev/prod changed"; return 1; }
+  [[ "$(git -C "$bare" log -1 --format='%an|%s' main)" == "jenkins-gitops-galaxy|ci(jenkins): promote 2.0.1 to staging (build #7) [skip ci]" ]] \
+    || { echo "    commit author/title: $(git -C "$bare" log -1 --format='%an|%s' main)"; return 1; }
+  git -C "$bare" show main:charts/gitops-galaxy/values-staging-images.yaml > "$TMP/p-staging-images.yaml"
+  diff <(grep '^#' charts/gitops-galaxy/values-staging-images.yaml) <(grep '^#' "$TMP/p-staging-images.yaml") >/dev/null \
+    || { echo "    header comment of values-staging-images.yaml changed"; return 1; }
+  # Prod is still refused: staging's result is "PROMOTING", not a pass.
+  if promote_to prod 2.0.1 >/dev/null 2>&1; then echo "    prod before the staging result must be refused"; return 1; fi
+  # The staging result, then prod.
+  bash "$gs" record --env staging --build "#7 version 2.0.1" --result "SUCCESS: 2.0.1 live on staging (promoted from dev)" \
+    --message "ci(jenkins): app-staging runs 2.0.1 (build #7)" >/dev/null 2>&1 || { echo "    record staging"; return 1; }
+  [[ "$(files_of)" == "argocd/apps/app-staging.yaml" ]] || { echo "    record staging touched: $(files_of)"; return 1; }
+  if bash "$gs" record --env staging --ignore 2.0.1 --build b --result r --message m >/dev/null 2>&1; then
+    echo "    record --env staging --ignore must be refused"; return 1; fi
+  if bash "$gs" rollback --env staging --failed 2.0.1 --build b --result r --message m x y >/dev/null 2>&1; then
+    echo "    rollback --env staging must be refused (restore is for staging/prod)"; return 1; fi
+  git -C "$bare" show main:charts/gitops-galaxy/values-prod-images.yaml > "$TMP/p-prod-before.yaml"
+  out="$(promote_to prod 2.0.1 2>/dev/null)" || { echo "    promote prod"; return 1; }
+  [[ "$out" == "2.0.0|$(git -C "$bare" rev-parse --short=7 main)" ]] || { echo "    promote prod output: '$out'"; return 1; }
+  [[ "$(files_of)" == "argocd/apps/app-prod.yaml charts/gitops-galaxy/values-prod-images.yaml" ]] \
+    || { echo "    promote prod touched: $(files_of)"; return 1; }
+  # Restore prod (the promotion failed): back to EXACTLY the file before.
+  if bash "$gs" restore --env prod --to 2.0.0 --failed 2.0.7 --build b --result r --message m >/dev/null 2>"$TMP/p-err.txt"; then
+    echo "    restore of a version prod does not run must be refused"; return 1; fi
+  grep -q "REFUSED" "$TMP/p-err.txt" || { echo "    unclear restore refusal: $(cat "$TMP/p-err.txt")"; return 1; }
+  out="$(bash "$gs" restore --env prod --to 2.0.0 --failed 2.0.1 --build "#7 version 2.0.1" \
+        --result "FAILED: 2.0.1 on prod - rolling back to 2.0.0" \
+        --message "ci(jenkins): roll back app-prod to 2.0.0 (2.0.1 failed)" 2>/dev/null)" || { echo "    restore prod"; return 1; }
+  [[ "$out" == "2.0.0|$(git -C "$bare" rev-parse --short=7 main)|new" ]] || { echo "    restore output: '$out'"; return 1; }
+  git -C "$bare" show main:charts/gitops-galaxy/values-prod-images.yaml | diff -q "$TMP/p-prod-before.yaml" - >/dev/null \
+    || { echo "    restore: values-prod-images.yaml is not the file before the promotion"; return 1; }
+  [[ "$(files_of)" == "argocd/apps/app-prod.yaml charts/gitops-galaxy/values-prod-images.yaml" ]] \
+    || { echo "    restore touched: $(files_of)"; return 1; }
+  [[ "$(git -C "$bare" log -1 --format='%an|%s' main)" == "jenkins-gitops-galaxy|ci(jenkins): roll back app-prod to 2.0.0 (2.0.1 failed) [skip ci]" ]] \
+    || { echo "    restore author/title"; return 1; }
+  out="$(bash "$gs" restore --env prod --to 2.0.0 --failed 2.0.1 --build "#7 version 2.0.1" \
+        --result "FAILED: 2.0.1 on prod - rolling back to 2.0.0" --message "again" 2>&1 >/dev/null)"
+  grep -q "nothing changed" <<<"$out" || { echo "    restore again should change nothing"; return 1; }
+  # Promoting what the environment already has: previous = the same version.
+  [[ "$(promote_to staging 2.0.1 2>/dev/null | cut -d'|' -f1)" == "2.0.1" ]] || { echo "    promote again: previous"; return 1; }
+  # Every pipeline commit: bot author and [skip ci] in the title.
+  ! grep -v '^test|' <<<"$(git -C "$bare" log --format='%an|%s' "$start..main")" | grep -v '^jenkins-gitops-galaxy|.*\[skip ci\]$' >/dev/null \
+    || { echo "    a pipeline commit without bot author or [skip ci]:"; git -C "$bare" log --format='      %an|%s' "$start..main"; return 1; }
+  # For the loop guard test: the pipeline's commits (author, full message).
+  git -C "$bare" log --author=jenkins-gitops-galaxy --format='%an%x1f%B%x1e' main > "$TMP/promote-commits.txt"
+  # The edited files are still valid objects.
+  for f in app-staging app-prod; do
+    git -C "$bare" show "main:argocd/apps/$f.yaml" > "$TMP/p-$f.yaml"
+    kconform -schema-location default -schema-location "$CRD_SCHEMAS" "$TMP/p-$f.yaml" >/dev/null \
+      || { echo "    edited $f fails kubeconform"; return 1; }
+  done
+  if command -v yamllint >/dev/null; then
+    yamllint -s -c .yamllint.yaml "$TMP/p-app-staging.yaml" "$TMP/p-app-prod.yaml" "$TMP/p-staging-images.yaml" \
+      || { echo "    edited files fail yamllint"; return 1; }
+  fi
+)
+try "ci/gitops.sh promote/restore: refuses a version dev (or staging) did not pass, writes only the env's 2 files, header kept, both tags, [skip ci], bot author, restore = the file before" \
+  promote_cases
+
+# Self-tests: a changed copy of ci/gitops.sh must make promote_cases FAIL.
+# (The patterns below are literal text of ci/gitops.sh - no shell expansion meant.)
+# shellcheck disable=SC2016
+promote_mutations() {
+  local m="$TMP/mut/ci"
+  mkdir -p "$m"; cp ci/rollback-target.sh "$m/"
+  sed 's/if \[\[ -n "\$P_GATE" \]\]; then "\$P_GATE" || return 1; fi/: no gate/' ci/gitops.sh > "$m/gitops.sh"
+  ! grep -q '"$P_GATE" || return 1' "$m/gitops.sh" || { echo "    mutation 1 not applied"; return 1; }
+  if promote_cases "$m/gitops.sh" >/dev/null 2>&1; then echo "    not detected: promotion gate removed"; return 1; fi
+  sed 's#IMAGES_FILE="charts/gitops-galaxy/values-\$1-images.yaml"#IMAGES_FILE="charts/gitops-galaxy/values-dev-images.yaml"#' ci/gitops.sh > "$m/gitops.sh"
+  ! grep -q 'values-$1-images' "$m/gitops.sh" || { echo "    mutation 2 not applied"; return 1; }
+  if promote_cases "$m/gitops.sh" >/dev/null 2>&1; then echo "    not detected: promote writes values-dev-images.yaml"; return 1; fi
+  sed 's/\[\[ "\$P_MESSAGE" == \*"\[skip ci\]"\* \]\] || P_MESSAGE=.*/: no skip ci/' ci/gitops.sh > "$m/gitops.sh"
+  if promote_cases "$m/gitops.sh" >/dev/null 2>&1; then echo "    not detected: commits without [skip ci]"; return 1; fi
+}
+try "self-test: promote_cases FAILS for a gitops.sh without the promotion gate, writing values-dev-images.yaml, without [skip ci]" \
+  promote_mutations
+
+# The loop guard rule (Groovy, cut out of the Jenkinsfile) on the REAL commits
+# promote_cases made: skipped as bot commits, and - if the author were a person -
+# still skipped by "[skip ci]" in the title (two independent guards).
+promotion_loop_guard() {
+  local jf="${1:-Jenkinsfile}" t="$TMP/promotion-guard.groovy"
+  [[ -s "$TMP/promote-commits.txt" ]] || { echo "    no promotion commits (promote_cases did not run)"; return 1; }
+  sed -n '/^\/\/ --- loop guard rule: begin/,/^\/\/ --- loop guard rule: end/p' "$jf" > "$t"
+  cat >> "$t" <<GROOVY
+List bots = 'argocd-image-updater,jenkins-gitops-galaxy'.tokenize(',')
+String all = new File('$TMP/promote-commits.txt').getText('UTF-8')
+int n = 0, bad = 0
+for (String rec in all.split('\u001e')) {
+    if (!rec.trim()) continue
+    def parts = rec.trim().split('\u001f', 2)
+    String author = parts[0], message = parts[1]
+    String asBot = loopGuardVerdict(author, message, bots)
+    String asPerson = loopGuardVerdict('a-person', message, bots)
+    if (asBot != 'bot author - no build' || asPerson != '[skip ci] in the title - no build') {
+        println "    \${author}: '\${firstLine(message)}' -> '\${asBot}' / as a person: '\${asPerson}'"
+        bad++
+    }
+    n++
+}
+if (bad || n < 4) { println "    \${bad} of \${n} promotion commits would start a build"; System.exit(1) }
+println "    \${n} promotion/restore/record commits: all skipped"
+GROOVY
+  groovy-run "$t"
+}
+loop_guard_mutation() {
+  sed "s/contains('\[skip ci\]')/contains('[never]')/g" Jenkinsfile > "$TMP/Jenkinsfile.mut"
+  if promotion_loop_guard "$TMP/Jenkinsfile.mut" >/dev/null 2>&1; then echo "    not detected: loop guard without the [skip ci] rule"; return 1; fi
+}
+if command -v groovy-run >/dev/null; then
+  try "loop guard rule (Groovy, from the Jenkinsfile) skips every real promotion commit: bot author AND [skip ci] in the title" promotion_loop_guard
+  try "self-test: that check FAILS when the loop guard loses its [skip ci] rule" loop_guard_mutation
+else
+  skip "promotion loop guard: groovy-run not installed (scripts/install-tools.sh --groovy)"
+fi
+
+# Names that must match: every params.X in the Jenkinsfile is a parameter of the
+# job (jenkins-casc.yaml, Job DSL) and the other way round; the hosts the pipeline
+# checks are the Ingress hosts of values-<env>.yaml; app-<env> Application files exist.
+# promotion_names [Jenkinsfile] [jenkins-casc.yaml]
+promotion_names() {
+  python3 - "${1:-Jenkinsfile}" "${2:-manifests/cicd/jenkins-casc.yaml}" <<'PY'
+import re, sys, yaml
+jf_path, casc_path = sys.argv[1:3]
+jf = open(jf_path).read()
+casc = yaml.safe_load(yaml.safe_load(open(casc_path))["data"]["casc.yaml"])
+dsl = casc["jobs"][0]["script"]
+defined = set(re.findall(r"(?:booleanParam|stringParam)\('([A-Z_0-9]+)'", dsl))
+used = set(re.findall(r"params\.([A-Z_0-9]+)", jf))
+errors = []
+for p in sorted(used - defined):
+    errors.append(f"params.{p} is used in the Jenkinsfile but not defined in jenkins-casc.yaml")
+for p in sorted(defined - used):
+    errors.append(f"parameter {p} is defined in jenkins-casc.yaml but not used in the Jenkinsfile")
+m = re.search(r"booleanParam\('PROMOTE_TO_PROD',\s*(true|false)", dsl)
+if not m or m.group(1) != "true":
+    errors.append("PROMOTE_TO_PROD must default to true")
+env = dict(re.findall(r"^\s+([A-Z_0-9]+)\s+= '([^']*)'", jf, re.M))
+for e in ("dev", "staging", "prod"):
+    host = yaml.safe_load(open(f"charts/gitops-galaxy/values-{e}.yaml"))["ingress"]["host"]
+    if host != f"app-{e}.{env.get('APP_DOMAIN', '?')}":
+        errors.append(f"app-{e}.APP_DOMAIN ({env.get('APP_DOMAIN')}) is not the Ingress host {host}")
+if env.get("SMOKE_HOST") != f"app-dev.{env.get('APP_DOMAIN')}":
+    errors.append("SMOKE_HOST is not app-dev.APP_DOMAIN")
+for stage in ("Promote to staging", "Promote to prod"):
+    if f"stage('{stage}')" not in jf:
+        errors.append(f"stage '{stage}' missing")
+for e in errors:
+    print("   ", e)
+raise SystemExit(1 if errors else 0)
+PY
+}
+names_mutation() {
+  sed "s/booleanParam('PROMOTE_TO_PROD', true/booleanParam('PROMOTE_TO_PRODUCTION', true/" \
+    manifests/cicd/jenkins-casc.yaml > "$TMP/casc.mut.yaml"
+  if promotion_names Jenkinsfile "$TMP/casc.mut.yaml" >/dev/null; then echo "    not detected: parameter renamed in jenkins-casc.yaml"; return 1; fi
+}
+try "names match: job parameters (jenkins-casc.yaml) = params.* in the Jenkinsfile, PROMOTE_TO_PROD default true, app-<env>.APP_DOMAIN = Ingress hosts" \
+  promotion_names
+try "self-test: that check FAILS for a renamed parameter" names_mutation
+
+# The read-only status demos reach their summary when every lookup fails (a
+# missing object, a sealed Vault, no cluster): fake kubectl/vault/argocd/curl/
+# crane that always fail. Expected: exit 1, "RESULT: FAIL" printed, no hang.
+# argocd-status.sh / jenkins-status.sh are not run here: they wait up to 60 s per item.
+demos_survive_failures() {
+  local fake="$TMP/fail-all/bin" d out rc
+  mkdir -p "$fake"
+  for t in kubectl vault argocd curl crane; do
+    printf '#!/bin/sh\necho "Error from server (NotFound): fake %s for validate.sh" >&2\nexit 1\n' "$t" > "$fake/$t"
+    chmod 755 "$fake/$t"
+  done
+  for d in envs-status db-secrets vault-status db-status image-updater-status; do
+    rc=0
+    out="$(PATH="$fake:$PATH" DEMO_SYNC_WAIT=1 timeout 60 bash "scripts/demo/$d.sh" 2>&1 </dev/null)" || rc=$?
+    if [[ "$rc" -ne 1 ]] || ! grep -q "RESULT: FAIL" <<<"$out"; then
+      echo "    $d.sh: exit $rc, summary lines $(grep -c 'RESULT:' <<<"$out" || true) - it stopped before the summary"
+      return 1
+    fi
+  done
+}
+# Self-test: the old unguarded line in a copy of envs-status.sh aborts it early.
+demos_mutation() {
+  local m="$TMP/demo-mut"
+  mkdir -p "$m/scripts/demo"
+  cp scripts/demo/lib.sh scripts/demo/image-lib.sh "$m/scripts/demo/"; cp scripts/vault-lib.sh "$m/scripts/"
+  sed 's/| base64 -d | sha256sum | cut -d. . -f1)" || secret_digest=missing/| base64 -d | sha256sum | cut -d" " -f1)"/' \
+    scripts/demo/envs-status.sh > "$m/scripts/demo/envs-status.sh"
+  grep -q 'secret_digest=missing' "$m/scripts/demo/envs-status.sh" && { echo "    mutation not applied"; return 1; }
+  local out rc=0
+  out="$(PATH="$TMP/fail-all/bin:$PATH" DEMO_SYNC_WAIT=1 timeout 60 bash "$m/scripts/demo/envs-status.sh" 2>&1 </dev/null)" || rc=$?
+  if grep -q "RESULT:" <<<"$out"; then echo "    not detected: the unguarded lookup still reached the summary"; return 1; fi
+}
+try "status demos (envs-status, db-secrets, vault-status, db-status, image-updater-status) reach RESULT: FAIL when every lookup fails" \
+  demos_survive_failures
+try "self-test: envs-status.sh with the old unguarded Secret lookup stops before its summary (the 5d bug)" demos_mutation
+
 section "Summary"
 printf '  %s\n' "${RESULTS[@]}"
 if [[ "$FAILED" -eq 0 ]]; then echo "RESULT: PASS"; else echo "RESULT: FAIL"; exit 1; fi

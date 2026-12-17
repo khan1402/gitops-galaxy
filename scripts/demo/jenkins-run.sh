@@ -21,9 +21,12 @@
 #   - app-dev is Synced/Healthy and runs X.Y.Z; the page through the Ingress shows it
 #   - the Application resource itself shows the result (spec.info, set from Git)
 #
-# Takes about 5-8 minutes (pod start, tests, two Kaniko builds, Trivy, the Image
-# Updater's 30 s interval, rollout). That is longer than the usual 60 s on
-# purpose: it is a real build. The progress lines are printed as it runs.
+# Takes about 5-8 minutes for the dev part (pod start, tests, two Kaniko builds,
+# Trivy, the Image Updater's 30 s interval, rollout); since step 5e the same
+# build then promotes the version to staging and prod (PROMOTE_TO_PROD defaults
+# to true): about 9-12 minutes in all. The promotion itself is checked by
+# jenkins-promote.sh. That is longer than the usual 60 s on purpose: it is a
+# real build. The progress lines are printed as it runs.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -35,7 +38,7 @@ need kubectl jq crane git curl
 cd "$ROOT"
 jenkins_login
 
-BUILD_TIMEOUT=900     # 15 min: the job's own timeout is 30 min
+BUILD_TIMEOUT=1200    # 20 min (incl. the promotion): the job's own timeout is 30 min
 POLL_WAIT=100         # SCM polling runs once a minute
 
 step "Starting point"

@@ -11,10 +11,11 @@
 #
 #   bash ci/gitops.sh line                      "1.0" - the version line the Image Updater follows
 #   bash ci/gitops.sh ignored                   ignored versions (ignoreTags), one per line
-#   bash ci/gitops.sh images                    "<backend tag> <frontend tag>" on main
+#   bash ci/gitops.sh images [env]              "<backend tag> <frontend tag>" on main (default env: dev)
 #   bash ci/gitops.sh wait-images <want> <sec>  wait until both tags on main are <want>
 #   bash ci/gitops.sh wait-images '!<v>' <sec>  wait until both tags are the same and NOT <v>
-#   bash ci/gitops.sh record --build <text> --result <text> --message <title> [--ignore <version>]
+#   bash ci/gitops.sh record [--env <env>] --build <text> --result <text> --message <title> [--ignore <version>]
+#        spec.info of app-<env> (default dev); --ignore only for dev
 #   bash ci/gitops.sh rollback --failed <version> --build <text> --result <text> --message <title> <tags-file>...
 #        both image tags set to the rollback target (ci/rollback-target.sh).
 #        Refuses to run unless <version> is ALREADY in ignoreTags on main.
@@ -23,6 +24,21 @@
 #          none  main already had the target - no commit needed; <commit> and
 #                <author> = the commit that last set the tags (e.g. the Image
 #                Updater in the text-sort edge case, docs/build-log.md)
+#   bash ci/gitops.sh promote --env staging|prod --version <v> --build <text> --result <text> --message <title>
+#        PROMOTION (step 5e): both tags in values-<env>-images.yaml = <v>, plus
+#        spec.info of app-<env>, in ONE commit. Refuses (exit 1, nothing
+#        written) unless the SOURCE environment passed <v> - on main:
+#          staging <- dev, prod <- staging
+#          both tags in values-<source>-images.yaml are <v>, and app-<source>'s
+#          "Pipeline result" says the pipeline checked <v> there:
+#          "SUCCESS: <v> live..." or "... rolled back to <v>"
+#        Prints "<previous>|<commit>": the version the environment had before
+#        (= <v> when it already had it: nothing to roll back to).
+#   bash ci/gitops.sh restore --env staging|prod --to <previous> --failed <v> --build ... --result ... --message ...
+#        rollback of a failed promotion: both tags back to <previous> (+ spec.info),
+#        one plain commit - the Image Updater is not involved (it only manages dev).
+#        Refuses unless the environment has <v> (or already <previous>) on main.
+#        Prints "<previous>|<commit>|new|none".
 #
 # A rollback is TWO commits, in this order (Jenkinsfile, rollback()):
 #   1. record --ignore <version>   ignoreTags only (+ spec.info)
@@ -35,6 +51,9 @@
 # nothing to change.
 #
 # Who writes what (see argocd/image-updater/app-dev.yaml):
+#   values-staging-images.yaml, values-prod-images.yaml: this script ONLY
+#                    ("promote", "restore") - nobody else, not the Image Updater
+#   spec.info in argocd/apps/app-staging.yaml, app-prod.yaml: this script
 #   values-dev-images.yaml (the image tags)
 #     forward updates: the Image Updater - never this script
 #     rollbacks:       this script ("rollback"), and ONLY to the version the
@@ -50,9 +69,18 @@
 set -euo pipefail
 
 : "${REPO_URL:?REPO_URL is not set}"
-IMAGES_FILE=charts/gitops-galaxy/values-dev-images.yaml
-IU_FILE=argocd/image-updater/app-dev.yaml
-APP_FILE=argocd/apps/app-dev.yaml
+IU_FILE=argocd/image-updater/app-dev.yaml   # the Image Updater - dev only
+# set_env <dev|staging|prod>: the two files of one environment.
+set_env() {
+  case "$1" in
+    dev|staging|prod) ;;
+    *) echo "unknown environment '$1' (dev, staging or prod)" >&2; return 2 ;;
+  esac
+  ENV_NAME="$1"
+  IMAGES_FILE="charts/gitops-galaxy/values-$1-images.yaml"
+  APP_FILE="argocd/apps/app-$1.yaml"
+}
+set_env dev
 GITOPS_DIR="${GITOPS_DIR:-$PWD/.gitops}"     # own clone of main, separate from the build checkout
 CI_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"   # ci/ - for rollback-target.sh
 
@@ -98,9 +126,13 @@ ignored() {
   show "$IU_FILE" | yaml_get 'd["spec"]["applicationRefs"][0]["commonUpdateSettings"].get("ignoreTags") or []'
 }
 
+# tags_of <images file> [ref]: "<backend tag> <frontend tag>" of that file on main.
+tags_of() { show "$1" | yaml_get '[d["backend"]["image"]["tag"] + " " + d["frontend"]["image"]["tag"]]'; }
+
 images() {
+  set_env "${1:-dev}"
   fetch_main
-  show "$IMAGES_FILE" | yaml_get '[d["backend"]["image"]["tag"] + " " + d["frontend"]["image"]["tag"]]'
+  tags_of "$IMAGES_FILE"
 }
 
 # wait_images <want|!not> <seconds>: poll main every 5 s. Prints "<version> <commit>".
@@ -168,25 +200,29 @@ set_tags() {
   mv "$file.new" "$file"
 }
 
-# check_edits <build> <result> <ignore|""> <target|"">: the edited files are
+# check_edits <build> <result> <ignore|""> <target|"">: the edited files of
+# the environment (APP_FILE, IMAGES_FILE; dev: also the ImageUpdater) are
 # valid YAML and hold exactly what was asked - a broken file is never pushed.
 check_edits() {
-  python3 - "$GITOPS_DIR" "$@" <<'PY'
+  python3 - "$GITOPS_DIR" "$ENV_NAME" "$APP_FILE" "$IMAGES_FILE" "$@" <<'PY'
 import sys, yaml
-d, build, result, ignore, target = sys.argv[1:6]
-app = yaml.safe_load(open(f"{d}/argocd/apps/app-dev.yaml"))
+d, env, app_file, images_file, build, result, ignore, target = sys.argv[1:9]
+app = yaml.safe_load(open(f"{d}/{app_file}"))
+assert app["metadata"]["name"] == f"app-{env}", app["metadata"]["name"]
 info = {i["name"]: i["value"] for i in app["spec"]["info"]}
 clean = lambda s: s.replace('"', "").replace("\\", "")
 assert info["Pipeline build"] == clean(build), info
 assert info["Pipeline result"] == clean(result), info
-iu = yaml.safe_load(open(f"{d}/argocd/image-updater/app-dev.yaml"))
-tags = iu["spec"]["applicationRefs"][0]["commonUpdateSettings"]["ignoreTags"] or []
-assert all(isinstance(t, str) for t in tags), tags
-if ignore:
-    assert ignore in tags, tags
-msg = f"    edited files are valid YAML; ignoreTags = {tags}"
+msg = f"    edited files are valid YAML (app-{env})"
+if env == "dev":
+    iu = yaml.safe_load(open(f"{d}/argocd/image-updater/app-dev.yaml"))
+    tags = iu["spec"]["applicationRefs"][0]["commonUpdateSettings"]["ignoreTags"] or []
+    assert all(isinstance(t, str) for t in tags), tags
+    if ignore:
+        assert ignore in tags, tags
+    msg += f"; ignoreTags = {tags}"
 if target:
-    img = yaml.safe_load(open(f"{d}/charts/gitops-galaxy/values-dev-images.yaml"))
+    img = yaml.safe_load(open(f"{d}/{images_file}"))
     now = (img["backend"]["image"]["tag"], img["frontend"]["image"]["tag"])
     assert now == (target, target), now
     msg += f"; image tags = {target}"
@@ -201,19 +237,25 @@ PY
 #   $P_IGNORE     (record) add this version to ignoreTags
 #   $P_TAG_FILES  (rollback) set both image tags to the rollback target, which is
 #                 worked out AGAIN on every attempt from ignoreTags on main
+#   $P_SET_TAGS   (promote, restore) set both image tags to exactly this version
+#   $P_GATE       (promote, restore) a check run on every attempt against the
+#                 newest main BEFORE any edit; if it fails, nothing is written
 # Prints the commit on stdout that holds the result: the new commit, or the
 # current main when there was nothing to commit.
-P_BUILD="" P_RESULT="" P_MESSAGE="" P_IGNORE="" P_TARGET=""
+P_BUILD="" P_RESULT="" P_MESSAGE="" P_IGNORE="" P_TARGET="" P_SET_TAGS="" P_GATE=""
 P_TAG_FILES=()
 publish() {
   [[ -n "$P_BUILD" && -n "$P_RESULT" && -n "$P_MESSAGE" ]] || { log "needs --build, --result and --message"; return 2; }
   : "${BOT_NAME:?BOT_NAME is not set}" "${BOT_EMAIL:?BOT_EMAIL is not set}"
   [[ "$P_MESSAGE" == *"[skip ci]"* ]] || P_MESSAGE="$P_MESSAGE [skip ci]"
 
-  local attempt files=("$APP_FILE" "$IU_FILE")
+  # dev: the ImageUpdater file too (ignoreTags); staging/prod: never.
+  local attempt files=("$APP_FILE")
+  [[ "$ENV_NAME" == dev ]] && files+=("$IU_FILE")
   for attempt in 1 2 3; do
     fetch_main
     git -C "$GITOPS_DIR" checkout --quiet --force -B main FETCH_HEAD
+    if [[ -n "$P_GATE" ]]; then "$P_GATE" || return 1; fi
     set_info "$GITOPS_DIR/$APP_FILE" "Pipeline build" "$P_BUILD"
     set_info "$GITOPS_DIR/$APP_FILE" "Pipeline result" "$P_RESULT"
     if [[ -n "$P_IGNORE" ]]; then
@@ -227,6 +269,11 @@ publish() {
       # The same rule as the Image Updater, read from the EDITED ImageUpdater
       # (with the failed version already ignored).
       P_TARGET="$(bash "$CI_DIR/rollback-target.sh" "$GITOPS_DIR/$IU_FILE" "${P_TAG_FILES[@]}")"
+      set_tags "$GITOPS_DIR/$IMAGES_FILE" "$P_TARGET"
+      files+=("$IMAGES_FILE")
+    fi
+    if [[ -n "$P_SET_TAGS" ]]; then
+      P_TARGET="$P_SET_TAGS"
       set_tags "$GITOPS_DIR/$IMAGES_FILE" "$P_TARGET"
       files+=("$IMAGES_FILE")
     fi
@@ -252,11 +299,15 @@ publish() {
   return 1
 }
 
-# parse_opts: the shared options --build --result --message (+ --ignore/--failed).
-P_FAILED=""
+# parse_opts: the shared options --build --result --message (+ --env, --ignore,
+# --failed, --version, --to).
+P_FAILED="" P_VERSION="" P_TO=""
 parse_opts() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --env)              set_env "$2" || return 2; shift 2 ;;
+      --version)          P_VERSION="$2"; shift 2 ;;
+      --to)               P_TO="$2"; shift 2 ;;
       --build)            P_BUILD="$2"; shift 2 ;;
       --result)           P_RESULT="$2"; shift 2 ;;
       --message)          P_MESSAGE="$2"; shift 2 ;;
@@ -271,7 +322,8 @@ parse_opts() {
 # record: spec.info (+ an ignored version), no image tags.
 record() {
   parse_opts "$@"
-  [[ ${#P_TAG_FILES[@]} -eq 0 && -z "$P_FAILED" ]] || { log "record takes no tag files and no --failed (use rollback)"; return 2; }
+  [[ ${#P_TAG_FILES[@]} -eq 0 && -z "$P_FAILED$P_VERSION$P_TO" ]] || { log "record takes no tag files, --failed, --version or --to"; return 2; }
+  [[ -z "$P_IGNORE" || "$ENV_NAME" == dev ]] || { log "--ignore is for dev only (ignoreTags belong to the Image Updater)"; return 2; }
   publish
 }
 
@@ -280,7 +332,8 @@ record() {
 # rollback, see the header) - otherwise the order is wrong: stop.
 rollback() {
   parse_opts "$@"
-  [[ -n "$P_FAILED" && -z "$P_IGNORE" ]] || { log "rollback needs --failed <version> (and no --ignore)"; return 2; }
+  [[ -n "$P_FAILED" && -z "$P_IGNORE$P_VERSION$P_TO" ]] || { log "rollback needs --failed <version> (and no --ignore/--version/--to)"; return 2; }
+  [[ "$ENV_NAME" == dev ]] || { log "rollback is for dev (Image Updater); use restore for staging/prod"; return 2; }
   [[ ${#P_TAG_FILES[@]} -gt 0 ]] || { log "rollback needs the Docker Hub tag files (one per image)"; return 2; }
   if ! grep -qxF "$P_FAILED" <<<"$(ignored)"; then
     log "ERROR: $P_FAILED is not in ignoreTags on main - commit it first (record --ignore $P_FAILED)"
@@ -305,13 +358,85 @@ rollback() {
   echo "$P_TARGET|${tag_commit:-?}|none|${author:-?}"
 }
 
+# --- Promotion (step 5e): staging <- dev, prod <- staging --------------------
+
+is_semver() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+
+# source_of <env>: where a version must have passed before it may enter <env>.
+source_of() { case "$1" in staging) echo dev ;; prod) echo staging ;; *) return 1 ;; esac; }
+
+# info_of <app file> <name>: one spec.info value of an Application file on main.
+info_of() { show "$1" | python3 -c 'import sys, yaml; print({i["name"]: i["value"] for i in yaml.safe_load(sys.stdin)["spec"]["info"]}[sys.argv[1]])' "$2"; }
+
+# gate_promote (publish runs it against the newest main): the SOURCE
+# environment has P_VERSION as both tags, and its "Pipeline result" says the
+# pipeline checked P_VERSION there (deploy + health check passed):
+#   "SUCCESS: <v> live..."     the normal path
+#   "... rolled back to <v>"   a rollback deployed <v> and its health check passed
+gate_promote() {
+  local src tags result
+  src="$(source_of "$ENV_NAME")"
+  tags="$(tags_of "charts/gitops-galaxy/values-$src-images.yaml")"
+  result="$(info_of "argocd/apps/app-$src.yaml" "Pipeline result")"
+  if [[ "$tags" != "$P_VERSION $P_VERSION" ]]; then
+    log "REFUSED: $P_VERSION has not passed $src - values-$src-images.yaml on main has '$tags'"
+    return 1
+  fi
+  if [[ "$result" != "SUCCESS: $P_VERSION live"* && "$result" != *" rolled back to $P_VERSION" ]]; then
+    log "REFUSED: $P_VERSION has not passed $src - app-$src \"Pipeline result\" is '$result'"
+    return 1
+  fi
+  log "    gate: $src runs $P_VERSION on main and passed it ('$result')"
+}
+
+# gate_restore: the environment still has the failed version (or already the
+# previous one - then nothing changes). Anything else: someone else changed it.
+gate_restore() {
+  local tags
+  tags="$(tags_of "$IMAGES_FILE")"
+  if [[ "$tags" != "$P_FAILED $P_FAILED" && "$tags" != "$P_TO $P_TO" ]]; then
+    log "REFUSED: values-$ENV_NAME-images.yaml on main has '$tags', not the failed $P_FAILED - not overwriting it"
+    return 1
+  fi
+}
+
+promote() {
+  parse_opts "$@"
+  [[ "$ENV_NAME" == staging || "$ENV_NAME" == prod ]] || { log "promote needs --env staging or --env prod"; return 2; }
+  is_semver "$P_VERSION" || { log "promote needs --version X.Y.Z (got '$P_VERSION')"; return 2; }
+  [[ -z "$P_IGNORE$P_FAILED$P_TO" && ${#P_TAG_FILES[@]} -eq 0 ]] || { log "promote takes only --env --version --build --result --message"; return 2; }
+  P_SET_TAGS="$P_VERSION" P_GATE=gate_promote
+  local commit previous
+  commit="$(publish)"
+  # The tags BEFORE this run: main as fetched by publish's last attempt.
+  previous="$(git -C "$GITOPS_DIR" show "FETCH_HEAD:$IMAGES_FILE" | yaml_get 'd["backend"]["image"]["tag"]')"
+  echo "$previous|${commit:0:7}"
+}
+
+restore() {
+  parse_opts "$@"
+  [[ "$ENV_NAME" == staging || "$ENV_NAME" == prod ]] || { log "restore needs --env staging or --env prod (dev: rollback)"; return 2; }
+  { is_semver "$P_TO" && is_semver "$P_FAILED"; } || { log "restore needs --to X.Y.Z and --failed X.Y.Z"; return 2; }
+  [[ "$P_TO" != "$P_FAILED" ]] || { log "restore: --to and --failed are the same version"; return 2; }
+  P_SET_TAGS="$P_TO" P_GATE=gate_restore
+  local commit
+  commit="$(publish)"
+  if [[ "$(git -C "$GITOPS_DIR" show "FETCH_HEAD:$IMAGES_FILE" | yaml_get 'd["backend"]["image"]["tag"]')" == "$P_TO" ]]; then
+    echo "$P_TO|${commit:0:7}|none"
+  else
+    echo "$P_TO|${commit:0:7}|new"
+  fi
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   line)        line ;;
   ignored)     ignored ;;
-  images)      images ;;
+  images)      images "${1:-dev}" ;;
   wait-images) wait_images "${1:?want}" "${2:?seconds}" ;;
   record)      record "$@" ;;
   rollback)    rollback "$@" ;;
-  *) log "usage: gitops.sh line|ignored|images|wait-images <want> <sec>|record ...|rollback ..."; exit 2 ;;
+  promote)     promote "$@" ;;
+  restore)     restore "$@" ;;
+  *) log "usage: gitops.sh line|ignored|images [env]|wait-images <want> <sec>|record ...|rollback ...|promote ...|restore ..."; exit 2 ;;
 esac

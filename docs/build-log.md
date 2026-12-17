@@ -1433,6 +1433,132 @@ before the next; a VM snapshot is taken between steps):
   check reads the policies from POLICY_DIR; the self-test uses a copy in
   $TMP.
 
+### Step 5d - Problem / Fix (live)
+- **Problem:** the first availability loop ran in the same terminal BEFORE
+  the push, so it did not cover the app-dev sync. **Fix:** none needed in
+  code; the loop was repeated in a second terminal during the sealed-Vault
+  test (app-prod, 360 x HTTP 200).
+- **Problem:** scripts/demo/envs-status.sh stopped in the middle, without a
+  summary, while the Secret gitops-galaxy-db-<env> did not exist yet
+  ("Error from server (NotFound)"): under `set -euo pipefail` the line
+  `kubectl get secret ... | base64 -d | sha256sum` ended the script.
+  **Fix (step 5e):** every lookup in the demos records a FAIL and goes on
+  (see Step 5e Problem / Fix).
+
+### Step 5e - Did
+- **Promotion dev -> staging -> prod in the Jenkinsfile**, two new stages
+  after "Record in Git": "Promote to staging" and "Promote to prod" (helper
+  `promote(target)`). Each runs: gate (the live source Application runs the
+  version, Synced + Healthy: `ci/argocd.sh running`) -> Git commit of both
+  tags in values-<env>-images.yaml + spec.info "PROMOTING" (`ci/gitops.sh
+  promote`) -> refresh root -> ArgoCD sync of app-<env> as user ci and wait
+  (`ci/argocd.sh deploy`, unchanged) -> health check through that
+  environment's Ingress (`scripts/smoke-test.sh`, unchanged, Host
+  app-<env>.APP_DOMAIN) -> spec.info "SUCCESS: X live on <env> (promoted from
+  <source>)".
+- **Rollback per environment** (each stage's `post { failure }`,
+  `rollbackPromotion(target)`): one plain commit of the previous tags
+  (`ci/gitops.sh restore`), deploy, health check of the previous version,
+  spec.info "FAILED: X on <env> - rolled back to <previous>". A failed stage
+  skips the next one, so a staging failure never reaches prod.
+- **ci/gitops.sh**: `--env dev|staging|prod` (files of that environment),
+  `images [env]`, `promote`, `restore`; `record --env` for spec.info of
+  app-staging/app-prod. dev commands (record, rollback, wait-images) work as
+  before.
+- **ci/argocd.sh running <app> <version>**: one read, PASS only if Synced,
+  Healthy and the pods run only that version.
+- **Job parameters** (manifests/cicd/jenkins-casc.yaml, Job DSL):
+  PROMOTE_TO_PROD (default true), PROMOTE_VERSION (default empty),
+  DEMO_FAIL_STAGING (default false); DEMO_BROKEN unchanged.
+- **Slack** (ci/notify.sh): new statuses PROMOTE_ROLLED_BACK,
+  PROMOTE_BLOCKED, PROMOTE_ROLLBACK_FAILED with the failed stage in the title
+  (NOTIFY_STAGE) and a "DEMO (DEMO_FAIL_STAGING)" prefix for the demo
+  (NOTIFY_DEMO). The SUCCESS text lists where the version runs.
+- **Demos**: scripts/demo/jenkins-promote.sh (normal / --no-prod / --version),
+  scripts/demo/jenkins-promote-fail.sh (staging failure, full build or
+  --version); helpers env_versions, git_env_versions, app_info,
+  wait_env_result, show_environments in image-lib.sh. jenkins-status.sh
+  checks the four parameters; jenkins-run.sh timeout 20 min (the build now
+  also promotes).
+- **validate.sh section 11** (8 checks): promote/restore against a throw-away
+  bare repository; the loop guard rule (Groovy, cut from the Jenkinsfile) on
+  the REAL promotion commits; parameter/host names; the status demos reach
+  their summary when every lookup fails; 4 self-tests (mutations).
+
+### Step 5e - Decisions
+- **Gate in two places.** Live (`argocd.sh running`: the source app runs the
+  version now) and Git (`gitops.sh promote`, checked again on every push
+  attempt against the newest main): both tags of the source file are the
+  version AND app-<source> "Pipeline result" says the pipeline checked it
+  there ("SUCCESS: X live..." or "... rolled back to X" - a rollback also
+  deploys and health-checks the version it goes back to). Staging's source is
+  dev, prod's source is staging; `--env dev` is refused (dev belongs to the
+  Image Updater).
+- **Only Jenkins writes staging/prod.** Every promotion commit is by
+  jenkins-gitops-galaxy with [skip ci] in the title, so the loop guard skips
+  it twice over (bot author, and [skip ci] even for a person's name);
+  validate.sh proves it on the commits the real script makes.
+- **Rollback = the previous tags, one commit.** The previous version comes
+  from the promote commit's parent (printed by `promote`). `restore` refuses
+  unless the environment still has the failed version, so it never
+  overwrites someone else's change. No ignoreTags, no wait for the Image
+  Updater: it does not watch staging/prod. If the environment ran the version
+  already before the build, there is nothing earlier to go back to: the
+  result is recorded and Slack says "rollback failed - manual action".
+- **A version that failed staging/prod is NOT added to the dev ignoreTags.**
+  Adding it would make the Image Updater move dev back to the next lower
+  version, although that version passed every dev check; a staging/prod
+  failure can come from that environment (its config, quota, database or an
+  outage) and not from the version. Without it: dev keeps the version (for
+  debugging), the gate still keeps it out of prod (staging's result is
+  FAILED), a fix is a new version (next-version.sh never reuses a tag), and
+  PROMOTE_VERSION can retry the same version once the environment is fixed.
+  Trade-off: dev keeps running a version that failed later; the Slack
+  message and app-staging spec.info say so.
+- **PROMOTE_VERSION: yes.** No build, no publish, no dev deploy: only the
+  promotion stages. Allowed only for X.Y.Z that Docker Hub has for both
+  images and that values-dev-images.yaml has on main (checked in Prepare);
+  the live gate and the dev result are checked again in "Promote to
+  staging". Use: finish a PROMOTE_TO_PROD=false run later, retry after an
+  environment problem, and a 3-5 min failure demo instead of 9-12 min.
+- **PROMOTE_TO_PROD=false** stops after staging (stage "Promote to prod"
+  skipped with a log line); prod keeps its version and spec.info.
+- **Staging-failure demo, honest trigger.** DEMO_FAIL_STAGING=true changes
+  ONLY the text the staging health check expects ("Frontend
+  X.Y.Z-DEMO-WRONG"); the version really runs on staging and the requests
+  really go through its Ingress. The log line, the build name, the build
+  description and the Slack title say DEMO. The rollback's own health check
+  uses the real version. The build ends FAILURE.
+- **Recording a result is not a deploy failure.** As for dev: a failed
+  spec.info commit makes the build UNSTABLE; the next environment is then
+  NOT promoted (its gate needs the recorded SUCCESS).
+- **Jenkinsfile loaded per build; parameters need a restart.** The JCasC
+  ConfigMap changes with the push; Jenkins reads it only at start. Until the
+  restart, params.PROMOTE_TO_PROD is null and the pipeline treats it as true.
+- **Timing** (from the build log): a normal dev build 5-8 min, a dev
+  rollback 6-9 min; each promotion adds about 1.5-2 min (pod rollout, the
+  HPA's first metrics, 6+ health-check requests, spec.info wait).
+
+### Step 5e - Problem / Fix (offline)
+- **Problem (from 5d live):** envs-status.sh stopped without a summary when
+  a Secret was missing (`set -euo pipefail` + `kubectl ... | base64 -d`).
+  **Fix:** every lookup in envs-status.sh, db-secrets.sh (incl. login()),
+  db-status.sh and image-updater-status.sh has a fallback (`2>/dev/null ||
+  <value>`, null-safe jq, `|| true`) and records a FAIL; the poll loops
+  honour DEMO_SYNC_WAIT. **Test:** validate.sh runs the five read-only demos
+  with kubectl/vault/argocd/curl/crane that always fail: each ends with exit
+  1 and "RESULT: FAIL". Self-test: the old line in a copy of envs-status.sh
+  stops before the summary.
+- **Problem:** the first fail-all run also started argocd-status.sh, which
+  waits 60 s per Application - it hung. **Fix:** that demo and
+  jenkins-status.sh are not part of the offline test.
+- **Problem:** image-updater-status.sh still aborted with failing tools: jq
+  "Cannot iterate over null" and a grep|cut pipeline. **Fix:** `// {}`,
+  `[]?` in jq and `|| value` fallbacks.
+- **Problem:** the promote test's `git revert` in the throw-away repository
+  used the global Git identity (a real name in a test commit). **Fix:** every
+  test commit sets `-c user.name=test -c user.email=test@test`.
+
 ## Review runbook notes
 Collected for the final README.
 - **After every VM boot: `bash scripts/vault-unseal.sh` (WSL laptop).** Vault
@@ -1449,6 +1575,10 @@ Collected for the final README.
 - Database secrets demo: `bash scripts/demo/db-secrets.sh`.
 - Environments demo: `bash scripts/demo/envs-status.sh` (versions, ESO,
   each backend's own login, Vault isolation per namespace). (From step 5d.)
+- Promotion demos (real builds): `bash scripts/demo/jenkins-promote.sh`
+  (9-12 min; `--version X.Y.Z` 3-5 min, `--no-prod`) and
+  `bash scripts/demo/jenkins-promote-fail.sh` (staging failure, DEMO).
+  After a change of the job parameters: restart Jenkins. (From step 5e.)
 
 ---
 
@@ -1573,14 +1703,31 @@ Step 5c - database passwords from Vault via ESO, managed roles, pg_hba:
 - [x] Committed as d9579ec
 
 Step 5d - app chart for three environments, app-staging + app-prod:
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (62 PASS, incl. section 10)
-- [ ] WSL: before: Vault unsealed (`bash scripts/demo/vault-status.sh` PASS); `kubectl get secrets -n app-dev` shows no database Secret; app-dev Synced/Healthy on 1.0.11
-- [ ] WSL: `bash scripts/install-argocd.sh` (RBAC: image-updater only app-dev) → `bash scripts/demo/argocd-rbac.sh` PASS (72 cases)
-- [ ] WSL: `kubectl apply -f argocd/projects/gitops-galaxy.yaml` (whitelist first), then push
-- [ ] WSL: app-dev: availability loop during the sync shows only HTTP 200; new backend pod has PG* + DATABASE_PASSWORD_FILE; frontend pods unchanged
-- [ ] WSL: app-staging, app-prod created by root, Synced/Healthy; pages app-staging / app-prod show 1.0.11
-- [ ] WSL: `bash scripts/demo/envs-status.sh` → RESULT: PASS (own login works, cross-env Vault path refused)
-- [ ] WSL: `bash scripts/demo/image-updater-status.sh` → PASS; only app-dev in the ImageUpdater
-- [ ] WSL: sealed test: delete pod vault-0 → app-* Degraded, pages still 200, Secrets unchanged; `bash scripts/vault-unseal.sh` refreshes app-dev/staging/prod + database → all Healthy
-- [ ] WSL: Group 1-5c still fine: argocd-status.sh (11 apps), db-secrets.sh, db-status.sh, vault-status.sh, argocd-drift.sh, jenkins-status.sh → PASS
-- [ ] Proxmox: VM snapshot `group5d-done`
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (62 PASS, incl. section 10)
+- [x] WSL: before: Vault unsealed (`bash scripts/demo/vault-status.sh` PASS); `kubectl get secrets -n app-dev` shows no database Secret; app-dev Synced/Healthy on 1.0.11
+- [x] WSL: `bash scripts/install-argocd.sh` (RBAC: image-updater only app-dev) (Helm revision 5) → `bash scripts/demo/argocd-rbac.sh` PASS (72 cases; image-updater denied on app-staging/app-prod)
+- [x] WSL: `kubectl apply -f argocd/projects/gitops-galaxy.yaml` (whitelist first), then push; all 11 Applications Synced/Healthy on 6dd219e
+- [x] WSL: app-dev: availability loop during the sync shows only HTTP 200; SecretStore Ready, ExternalSecret gitops-galaxy-db-dev SecretSynced, Secret basic-auth 5 keys; ONE new backend pod, frontend pods unchanged; /var/run/secrets/database has the 5 keys as ..data links, group appuser (availability loop: see Step 5d Problem / Fix (live))
+- [x] WSL: app-staging, app-prod created by root, Synced/Healthy; pages app-staging / app-prod show "Frontend 1.0.11 · Backend 1.0.11"
+- [x] WSL: `bash scripts/demo/envs-status.sh` → RESULT: PASS (36 checks, 17 s; own login per env works, cross-env Vault paths 403)
+- [x] WSL: `bash scripts/demo/image-updater-status.sh` → PASS; still only app-dev in the ImageUpdater
+- [x] WSL: sealed test: delete pod vault-0 → app-dev/staging/prod Synced/Degraded, Secret in app-prod resourceVersion unchanged (161861), availability loop on app-prod during the whole test 360 x HTTP 200; `bash scripts/vault-unseal.sh` refreshed app-dev, app-prod, app-staging, database → all Healthy within 20 s
+- [x] WSL: Group 1-5c still fine: argocd-status.sh (11 apps), db-secrets.sh, db-status.sh, vault-status.sh, envs-status.sh, jenkins-status.sh → PASS
+- [x] Proxmox: VM snapshot `group5d-done`
+- [x] Committed as 6dd219e
+
+Step 5e - promotion dev -> staging -> prod by the pipeline:
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (70 PASS, incl. section 11)
+- [ ] WSL: before: Vault unsealed, `bash scripts/demo/envs-status.sh` PASS; note the versions of dev/staging/prod
+- [ ] WSL: push; the polling build for this commit is NOT_BUILT ([skip ci]); Application jenkins Synced on the new commit; ConfigMap jenkins-casc has PROMOTE_TO_PROD
+- [ ] WSL: `kubectl -n cicd rollout restart statefulset/jenkins` + rollout status; `bash scripts/demo/jenkins-status.sh` → PASS (4 parameters with defaults, Jenkinsfile lint OK)
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh` → RESULT: PASS (build SUCCESS; dev, staging, prod on the new version; spec.info of app-staging/app-prod; promotion commits by jenkins-gitops-galaxy with [skip ci]; no build started by them); Slack SUCCESS "live on dev, staging, prod"
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --no-prod` → PASS (prod unchanged, "[Promote to prod] skipped: PROMOTE_TO_PROD=false")
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <the --no-prod version>` → PASS (no build stages; prod gets it)
+- [ ] WSL: `bash scripts/demo/jenkins-promote-fail.sh` → PASS (build FAILURE; DEMO line; staging rolled back; prod untouched; version not in ignoreTags); Slack "DEMO (DEMO_FAIL_STAGING) - :warning: Stage "Promote to staging" failed ..."
+- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <the version dev runs>` → PASS (all three level again)
+- [ ] Jenkins UI: Build with Parameters, PROMOTE_VERSION=1.0.1 → FAILURE in Prepare ("refused"), Slack PROMOTE_BLOCKED, no new commit on main
+- [ ] WSL: regression: `bash scripts/demo/jenkins-rollback.sh` → PASS (dev rollback as before; staging/prod unchanged: envs-status.sh)
+- [ ] WSL: argocd-status.sh, image-updater-status.sh, envs-status.sh, jenkins-status.sh → PASS
+- [ ] Proxmox: VM snapshot `group5e-done`
+- [ ] Committed as ...

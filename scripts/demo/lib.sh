@@ -70,8 +70,11 @@ verify() {
 # Synced/Healthy (default max 60 s) and print its last "sync/health" state.
 # Used as the start check of demos: right after an earlier demo the rollout
 # may still be settling (Progressing), which is not a failure of this demo.
+# DEMO_SYNC_WAIT overrides the default (here and in the demos' other "wait
+# until it settles" loops) - only for validate.sh's offline test, where
+# nothing ever settles.
 wait_synced_healthy() {
-  local app="$1" timeout="${2:-60}" start=$SECONDS state
+  local app="$1" timeout="${2:-${DEMO_SYNC_WAIT:-60}}" start=$SECONDS state
   while true; do
     state="$(kubectl get application "$app" -n argocd -o jsonpath='{.status.sync.status}/{.status.health.status}' 2>/dev/null || true)"
     if [[ "$state" == "Synced/Healthy" ]] || (( SECONDS - start >= timeout )); then

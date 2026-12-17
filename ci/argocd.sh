@@ -6,6 +6,8 @@
 #   bash ci/argocd.sh whoami                           check the token: logged in as "ci"
 #   bash ci/argocd.sh refresh <app>                    ask ArgoCD to read Git now
 #   bash ci/argocd.sh deploy <app> <version> <sec>     refresh, sync, wait until <version> runs
+#   bash ci/argocd.sh running <app> <version>         promotion gate: the LIVE app is Synced +
+#                                                      Healthy and its pods run only <version>
 #   bash ci/argocd.sh wait-info <app> <name> <value> <sec>
 #                                                      wait until spec.info shows the value
 #   bash ci/argocd.sh wait-ignored <version> <sec>     rollback: wait until the LIVE
@@ -128,6 +130,26 @@ deploy() {
   return 1
 }
 
+# running <app> <version> - the promotion gate (Jenkinsfile, promote()): a
+# version enters staging/prod only from an environment that RUNS it now:
+# sync Synced, health Healthy, and the app's pods run only <prefix>-*:<version>.
+# One read, no waiting: the source environment was checked a moment earlier.
+running() {
+  local app="$1" version="$2" sync health images
+  # shellcheck disable=SC2016  # $p is a jq variable, not a shell variable
+  IFS='|' read -r sync health images <<<"$(argocd app get "$app" -o json | "$JQ" -r --arg p "$IMAGE_REPO_PREFIX-" '
+    [ .status.sync.status, .status.health.status,
+      ([.status.summary.images[]? | select(startswith($p)) | sub("^.*:"; "")] | unique | join(","))
+    ] | map(tostring) | join("|")')"
+  echo "  $app: sync=$sync health=$health images=${images:-none}"
+  if [[ "$sync" == "Synced" && "$health" == "Healthy" && "$images" == "$version" ]]; then
+    echo "PASS: $app runs $version (Synced, Healthy)"
+    return 0
+  fi
+  echo "REFUSED: $app does not run $version as Synced + Healthy - it is not promoted"
+  return 1
+}
+
 # wait-info <app> <name> <value> <seconds>: the Application resource itself
 # shows what the pipeline wrote to Git (root app synced argocd/apps/).
 wait_info() {
@@ -192,7 +214,8 @@ case "$cmd" in
   whoami)    whoami ;;
   refresh)   refresh "${1:?app}" ;;
   deploy)    deploy "${1:?app}" "${2:?version}" "${3:?seconds}" ;;
+  running)   running "${1:?app}" "${2:?version}" ;;
   wait-info) wait_info "${1:?app}" "${2:?name}" "${3:?value}" "${4:?seconds}" ;;
   wait-ignored) wait_ignored "${1:?version}" "${2:?seconds}" ;;
-  *) echo "usage: argocd.sh whoami|refresh <app>|deploy <app> <version> <sec>|wait-info <app> <name> <value> <sec>|wait-ignored <version> <sec>"; exit 2 ;;
+  *) echo "usage: argocd.sh whoami|refresh <app>|deploy <app> <version> <sec>|running <app> <version>|wait-info <app> <name> <value> <sec>|wait-ignored <version> <sec>"; exit 2 ;;
 esac

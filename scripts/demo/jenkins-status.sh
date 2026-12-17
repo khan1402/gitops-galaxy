@@ -8,7 +8,8 @@
 #
 # Shows and checks:
 #   - the Jenkins pod is ready, the UI answers through the Ingress
-#   - the job "gitops-galaxy": parameter DEMO_BROKEN, SCM polling every minute,
+#   - the job "gitops-galaxy": parameters DEMO_BROKEN, PROMOTE_TO_PROD, PROMOTE_VERSION,
+#     DEMO_FAIL_STAGING with their defaults, SCM polling every minute,
 #     Jenkinsfile loaded with a full checkout (lightweight=false, loop guard)
 #   - the Jenkinsfile in this checkout passes Jenkins' declarative linter
 #   - the credentials exist (IDs only, never values) and the Secrets they are
@@ -38,8 +39,12 @@ verify "REST API login as admin works (whoAmI: ${who:-none})" test "$who" = "adm
 step "Job $JOB (Job DSL in manifests/cicd/jenkins-casc.yaml)"
 job="$(jget "$JOB_PATH/api/json?tree=name,buildable,property[parameterDefinitions[name,defaultParameterValue[value]]]" || true)"
 verify "job $JOB exists and can be built" test "$(jq -r '.buildable' <<<"$job")" = "true"
-param="$(jq -r '.property[]?.parameterDefinitions[]? | select(.name == "DEMO_BROKEN") | .defaultParameterValue.value' <<<"$job")"
-verify "parameter DEMO_BROKEN exists, default false (got: ${param:-missing})" test "$param" = "false"
+# The parameters and their defaults (step 5e added three; a JCasC change is
+# only applied after a Jenkins restart - a missing one means: restart Jenkins).
+for p in DEMO_BROKEN=false PROMOTE_TO_PROD=true PROMOTE_VERSION= DEMO_FAIL_STAGING=false; do
+  param="$(jq -r --arg n "${p%%=*}" '[.property[]?.parameterDefinitions[]? | select(.name == $n)] | if length == 0 then "missing" else (.[0].defaultParameterValue.value | tostring) end' <<<"$job" 2>/dev/null || echo missing)"
+  verify "parameter ${p%%=*} exists, default '${p#*=}' (got: '$param')" test "$param" = "${p#*=}"
+done
 config="$(jget "$JOB_PATH/config.xml" || true)"
 spec="$(sed -n '/SCMTrigger/,/<\/hudson.triggers.SCMTrigger>/ s/.*<spec>\(.*\)<\/spec>.*/\1/p' <<<"$config")"
 verify "trigger: SCM polling '${spec:-none}' (every minute)" test "$spec" = "* * * * *"

@@ -5,7 +5,10 @@
 #
 # Runs in the build pod's "tools" container (Jenkinsfile, post section of the
 # stage "CI/CD"), in the workspace (git, python3 and curl are installed there).
-# NOTIFY_STATUS: SUCCESS | BLOCKED | ROLLED_BACK | ROLLBACK_FAILED
+# NOTIFY_STATUS: SUCCESS | BLOCKED | ROLLED_BACK | ROLLBACK_FAILED       (dev / the build)
+#                PROMOTE_ROLLED_BACK | PROMOTE_BLOCKED | PROMOTE_ROLLBACK_FAILED (staging/prod)
+# NOTIFY_STAGE (optional): the failed stage, e.g. "Promote to staging" - named in the title.
+# NOTIFY_DEMO  (optional): the DEMO parameter of the build - the title starts with "DEMO".
 # Needs SLACK_WEBHOOK_URL - Jenkins provides it from the 'slack-webhook' credential.
 # The "Version" field comes from VERSION (set by the pipeline in stage "Prepare").
 #
@@ -19,9 +22,13 @@ case "${NOTIFY_STATUS:-}" in
   BLOCKED)         color="#d00000"; title=":no_entry: Blocked - nothing was deployed" ;;
   ROLLED_BACK)     color="#f2a900"; title=":warning: Deploy failed - automatically rolled back" ;;
   ROLLBACK_FAILED) color="#d00000"; title=":rotating_light: Deploy AND rollback failed - manual action needed" ;;
+  PROMOTE_ROLLED_BACK)     color="#f2a900"; title=":warning: Stage \"${NOTIFY_STAGE:-promotion}\" failed - that environment rolled back" ;;
+  PROMOTE_BLOCKED)         color="#d00000"; title=":no_entry: Stage \"${NOTIFY_STAGE:-Prepare}\" stopped the promotion - nothing was changed" ;;
+  PROMOTE_ROLLBACK_FAILED) color="#d00000"; title=":rotating_light: Stage \"${NOTIFY_STAGE:-promotion}\" failed AND its rollback failed - manual action needed" ;;
   *)               color="#808080"; title="${NOTIFY_STATUS:-Pipeline result}" ;;
 esac
 
+[[ -n "${NOTIFY_DEMO:-}" ]] && title="DEMO ($NOTIFY_DEMO) - $title"
 export NOTIFY_COLOR="$color" NOTIFY_TITLE="$title"
 NOTIFY_COMMIT="$(git log -1 --format='%h %s (%an)' 2>/dev/null || echo unknown)"
 export NOTIFY_COMMIT

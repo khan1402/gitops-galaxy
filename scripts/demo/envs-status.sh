@@ -26,7 +26,9 @@
 #      is refused another environment's path - Vault's own answer
 #
 # Passwords and tokens: never printed, never on a command line, never in a
-# file. Finishes in about 30 s.
+# file. Finishes in about 20 s.
+# Every lookup that fails (missing object, sealed Vault, no cluster) is
+# recorded as a FAIL and the demo goes on to its summary.
 set -euo pipefail
 # shellcheck source=lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -47,7 +49,9 @@ primary="$(kubectl get cluster "$DB_CLUSTER" -n "$DB_NS" -o jsonpath='{.status.c
 # travels only through the pipe (stdin of kubectl exec).
 login_own_db() {
   local user
-  user="$(kubectl get secret "$2" -n "$1" -o jsonpath='{.data.username}' | base64 -d)"
+  user="$(kubectl get secret "$2" -n "$1" -o jsonpath='{.data.username}' 2>/dev/null | base64 -d)" \
+    || { echo "Secret $1/$2 not found"; return 1; }
+  [[ -n "$primary" ]] || { echo "PostgreSQL cluster $DB_NS/$DB_CLUSTER not found"; return 1; }
   kubectl get secret "$2" -n "$1" -o jsonpath='{.data.password}' | base64 -d \
     | kubectl exec -i -n "$DB_NS" "$primary" -c postgres -- bash -c '
         IFS= read -r PGPASSWORD || true
@@ -72,7 +76,11 @@ print(os.environ.get("PGUSER", "-"), os.environ.get("PGDATABASE", "-"), tcp, dig
 '
 
 echo "==> Connecting to Vault (kubectl port-forward -> $VAULT_ADDR)"
-vault_connect
+vault_ok=true
+if ! vault_connect; then
+  vault_ok=false
+  check 1 "Vault reachable through kubectl port-forward (the isolation steps below are skipped)"
+fi
 
 for env in "${ENVIRONMENTS[@]}"; do
   ns="app-$env"
@@ -105,21 +113,23 @@ for env in "${ENVIRONMENTS[@]}"; do
   step "$env: the backend's login (values never shown)"
   pod_out="$(kubectl exec -n "$ns" deploy/gitops-galaxy-backend -c backend -- python -c "$POD_CHECK" 2>/dev/null || true)"
   read -r pg_user pg_db tcp pod_digest <<<"${pod_out:-- - - -}"
-  secret_digest="$(kubectl get secret "$secret" -n "$ns" -o jsonpath='{.data.password}' | base64 -d | sha256sum | cut -d' ' -f1)"
+  # pipefail: a missing Secret makes the whole pipeline fail -> "missing".
+  secret_digest="$(kubectl get secret "$secret" -n "$ns" -o jsonpath='{.data.password}' 2>/dev/null \
+                   | base64 -d | sha256sum | cut -d' ' -f1)" || secret_digest=missing
   echo "    backend pod: PGUSER=$pg_user PGDATABASE=$pg_db, database Service $tcp"
   verify "$env backend: PGUSER and PGDATABASE are app_$env" test "$pg_user/$pg_db" = "app_$env/app_$env"
   verify "$env backend: the database Service answers (TCP)" test "$tcp" = "reachable"
   verify "$env backend: password file in the pod = password in Secret $ns/$secret (hashes compared, not shown)" \
     test "$pod_digest" != "-" -a "$pod_digest" = "$secret_digest"
-  if [[ -n "$primary" ]]; then
-    out="$(login_own_db "$ns" "$secret" "app_$env" || true)"
-    echo "    login with $ns/$secret: ${out##*FATAL:  }"
-    verify "$env: this login works for its own database app_$env" test "$out" = "app_$env@app_$env"
-  else
-    check 1 "$env: login test - PostgreSQL cluster $DB_NS/$DB_CLUSTER not found"
-  fi
+  out="$(login_own_db "$ns" "$secret" "app_$env" || true)"
+  echo "    login with $ns/$secret: ${out##*FATAL:  }"
+  verify "$env: this login works for its own database app_$env" test "$out" = "app_$env@app_$env"
 
   step "$env: Vault isolation (ServiceAccount $ns/eso-vault, role $app)"
+  if [[ "$vault_ok" != true ]]; then
+    check 1 "$env: Vault isolation not checked - Vault not reachable"
+    continue
+  fi
   other="$(other_env "$env")"
   jwt="$(kubectl create token eso-vault -n "$ns" --audience vault --duration 10m 2>/dev/null || true)"
   answer="$(printf '%s' "$jwt" | vault write -format=json auth/kubernetes/login role="$app" jwt=- 2>&1 || true)"

@@ -20,6 +20,12 @@
 #   push_test_version NEW    copy the current dev images as NEW, with APP_VERSION=NEW
 #   wait_pipeline_result WANT [SEC]  wait (default 60 s) until app-dev's spec.info
 #                            "Pipeline result" is WANT; prints the value it ends with
+# Promotion (step 5e) - <env> is dev, staging or prod:
+#   env_versions ENV         "backend=<tag> frontend=<tag>" of app-<env> (live Deployments)
+#   git_env_versions ENV     the two tags in values-<env>-images.yaml on main (fetched first)
+#   app_info ENV NAME        one spec.info value of the Application app-<env>
+#   wait_env_result ENV WANT [SEC]  like wait_pipeline_result, for app-<env>
+#   show_environments        Git tags, live pods, page and spec.info of all three
 
 # Shared settings, used by the scripts that load this file.
 # shellcheck disable=SC2034
@@ -30,7 +36,8 @@ IU_NS=argocd
 IU_NAME=app-dev                                  # the ImageUpdater object
 IMAGES_FILE=charts/gitops-galaxy/values-dev-images.yaml
 GIT_REPO_URL="https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git"
-APP_URL="http://app-dev.192.168.0.122.nip.io/"
+APP_DOMAIN="192.168.0.122.nip.io"               # app-<env>.APP_DOMAIN = Ingress host of <env>
+APP_URL="http://app-dev.$APP_DOMAIN/"
 
 # wait_pipeline_result <want> [seconds]: the pipeline's last Git commit
 # (spec.info) reaches the Application through the root app - usually within
@@ -152,4 +159,44 @@ image_updater_checked_after() {
   local last
   last="$(kubectl get imageupdater "$IU_NAME" -n "$IU_NS" -o jsonpath='{.status.lastCheckedAt}')"
   [[ -n "$last" && "$last" > "$1" ]]
+}
+
+# --- Promotion (step 5e) ------------------------------------------------------
+
+env_versions() {
+  local c out=""
+  for c in "${IMAGES[@]}"; do
+    out+="$c=$(kubectl get deployment "gitops-galaxy-$c" -n "app-$1" -o jsonpath='{.spec.template.spec.containers[0].image}' 2>/dev/null | sed 's/.*://') "
+  done
+  echo "${out% }"
+}
+
+git_env_versions() {
+  git -C "$ROOT" fetch --quiet "$GIT_REPO_URL" main 2>/dev/null || return 1
+  git -C "$ROOT" show "FETCH_HEAD:charts/gitops-galaxy/values-$1-images.yaml" | grep -o 'tag: "[^"]*"' | cut -d'"' -f2 | xargs
+}
+
+app_info() {
+  kubectl get application "app-$1" -n argocd -o jsonpath="{.spec.info[?(@.name==\"$2\")].value}" 2>/dev/null || true
+}
+
+wait_env_result() {
+  local env="$1" want="$2" timeout="${3:-60}" start=$SECONDS now
+  while true; do
+    now="$(app_info "$env" "Pipeline result")"
+    if [[ "$now" == "$want" ]] || (( SECONDS - start >= timeout )); then
+      echo "$now"; return 0
+    fi
+    printf '  %2d s  app-%s "Pipeline result" is "%s" - waiting (max %d s)\n' "$((SECONDS - start))" "$env" "$now" "$timeout" >&2
+    sleep 3
+  done
+}
+
+show_environments() {
+  local e
+  for e in dev staging prod; do
+    printf '  %-8s Git %-15s pods %-36s page %s\n' "$e" "$(git_env_versions "$e" || echo '?')" \
+      "$(env_versions "$e")" "$(page_versions "http://app-$e.$APP_DOMAIN/")"
+    printf '  %-8s spec.info: build "%s", result "%s"\n' "" "$(app_info "$e" "Pipeline build")" "$(app_info "$e" "Pipeline result")"
+  done
 }

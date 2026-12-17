@@ -45,7 +45,7 @@ verify "all PostgreSQL pods are Ready" \
   kubectl wait pod -n "$NS" -l cnpg.io/cluster="$CLUSTER",cnpg.io/podRole=instance \
     --for=condition=Ready --timeout=5s
 run kubectl get pvc -n "$NS" -l cnpg.io/cluster="$CLUSTER"
-pvc_phases="$(kubectl get pvc -n "$NS" -l cnpg.io/cluster="$CLUSTER" -o jsonpath='{.items[*].status.phase}')"
+pvc_phases="$(kubectl get pvc -n "$NS" -l cnpg.io/cluster="$CLUSTER" -o jsonpath='{.items[*].status.phase}' 2>/dev/null || true)"
 # PASS only if there is at least one PVC and every PVC is Bound.
 all_bound() { [[ -n "$1" ]] && ! grep -qvx Bound <<<"${1// /$'\n'}"; }
 verify "data volume(s) Bound: ${pvc_phases:-none}" all_bound "$pvc_phases"

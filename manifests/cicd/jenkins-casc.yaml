@@ -120,10 +120,22 @@ data:
       - script: |
           pipelineJob('gitops-galaxy') {
             description('GitOps pipeline: test, build, scan, publish X.Y.Z; Image Updater + ArgoCD deploy app-dev; ' +
-                        'automatic rollback through ignoreTags. Steps: Jenkinsfile in Git.')
+                        'automatic rollback through ignoreTags; then promotion dev -> staging -> prod (each ' +
+                        'environment rolled back on its own if it fails). Steps: Jenkinsfile in Git.')
+            // A change here needs a Jenkins restart after ArgoCD synced this
+            // ConfigMap (JCasC reads it at start). The Jenkinsfile uses every
+            // parameter as params.<NAME> (names checked by scripts/validate.sh).
             parameters {
               booleanParam('DEMO_BROKEN', false,
                            'Publish a version that crashes at start (crane mutate --cmd) to show the automatic rollback.')
+              booleanParam('PROMOTE_TO_PROD', true,
+                           'After staging passed, promote the version to prod too. false = stop after staging.')
+              stringParam('PROMOTE_VERSION', '',
+                          'Empty = normal build. X.Y.Z = no build: promote this version, which app-dev runs now ' +
+                          '(and Docker Hub has for both images), to staging (and prod).')
+              booleanParam('DEMO_FAIL_STAGING', false,
+                           'DEMO: the staging health check expects a page text that does not exist, so staging ' +
+                           'fails and is rolled back; prod is not touched.')
             }
             properties {
               pipelineTriggers {
