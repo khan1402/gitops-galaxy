@@ -1,0 +1,100 @@
+{{- /*
+database-login.yaml - the backend's database login, fetched from Vault by the External Secrets Operator.
+
+Rendered only with database.enabled (values-dev/staging/prod.yaml). Three
+objects in the release namespace:
+  ServiceAccount eso-vault  the identity ESO uses to log in to Vault. No pod
+                            runs as it, so it never gets a token mounted.
+  SecretStore vault         Vault address + Kubernetes auth: ESO asks the
+                            Kubernetes API for a short-lived token of
+                            eso-vault (audience "vault") and logs in with the
+                            Vault role database.vaultRole. That role accepts
+                            only eso-vault in THIS namespace and gives only
+                            this environment's policy.
+  ExternalSecret            reads database.vaultPath (the environment's own
+                            login) and writes the Secret database.secretName.
+
+Sync waves (ArgoCD starts a wave only when the previous one is Healthy):
+ServiceAccount + SecretStore -2, ExternalSecret -1, everything else 0. So the
+Secret exists before the backend Deployment that mounts it is applied.
+
+ExternalSecret settings (the same as in database/vault-secrets.yaml, step 5c):
+  creationPolicy Owner    ESO owns the Secret and restores it at once if it
+                          is changed or deleted by hand
+  deletionPolicy Retain   an empty answer from Vault never deletes the Secret;
+                          a sealed / unreachable Vault is an error and leaves
+                          the Secret untouched
+  template                sets type and labels; without one, ESO would copy
+                          ArgoCD's tracking annotation onto the Secret
+  data                    exactly the five keys a PostgreSQL client needs
+*/ -}}
+{{- if .Values.database.enabled }}
+{{- $db := .Values.database }}
+{{- $ctx := dict "root" $ "component" "database-login" }}
+{{- $secretName := required "database.secretName is required when database.enabled" $db.secretName }}
+{{- $vaultPath := required "database.vaultPath is required when database.enabled" $db.vaultPath }}
+{{- $vaultRole := required "database.vaultRole is required when database.enabled" $db.vaultRole }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $db.serviceAccountName }}
+  labels:
+    {{- include "gitops-galaxy.helperLabels" $ctx | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+automountServiceAccountToken: false
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: vault
+  labels:
+    {{- include "gitops-galaxy.helperLabels" $ctx | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-2"
+spec:
+  provider:
+    vault:
+      server: {{ $db.vaultServer | quote }}
+      path: {{ $db.vaultKvMount | quote }}
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: {{ $db.vaultAuthMount | quote }}
+          role: {{ $vaultRole | quote }}
+          serviceAccountRef:
+            name: {{ $db.serviceAccountName }}
+            audiences:
+              - {{ $db.audience | quote }}
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: {{ $secretName }}
+  labels:
+    {{- include "gitops-galaxy.helperLabels" $ctx | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/sync-wave: "-1"
+spec:
+  refreshInterval: {{ $db.refreshInterval | quote }}
+  secretStoreRef:
+    kind: SecretStore
+    name: vault
+  target:
+    name: {{ $secretName }}
+    creationPolicy: Owner
+    deletionPolicy: Retain
+    template:
+      type: kubernetes.io/basic-auth
+      engineVersion: v2
+      metadata:
+        labels:
+          {{- include "gitops-galaxy.helperLabels" $ctx | nindent 10 }}
+  data:
+    {{- range list "username" "password" "dbname" "host" "port" }}
+    - secretKey: {{ . }}
+      remoteRef:
+        key: {{ $vaultPath | quote }}
+        property: {{ . }}
+    {{- end }}
+{{- end }}

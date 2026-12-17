@@ -1,0 +1,16 @@
+# values-prod-images.yaml - the image versions of the PROD environment.
+#
+# WRITTEN BY THE JENKINS PIPELINE ONLY (step 5e) - do not edit by hand.
+# Promotion: a version reaches prod only after it passed staging.
+# Not touched by the ArgoCD Image Updater (it writes only values-dev-images.yaml).
+# The ArgoCD Application "app-prod" reads this file after values-prod.yaml, so
+# these lines win. Backend and frontend always run the same version.
+# Start value: the version app-dev ran when the environment was created.
+backend:
+  image:
+    repository: zeek14/galaxy-backend
+    tag: "1.0.11"
+frontend:
+  image:
+    repository: zeek14/galaxy-frontend
+    tag: "1.0.11"

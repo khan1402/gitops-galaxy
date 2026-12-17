@@ -18,15 +18,18 @@
 #      Application refers to them (the root app manages them afterwards)
 #   5. Root Application (kubectl)     - from here on ArgoCD deploys everything
 #      from Git, wave by wave: cluster-base, cnpg-operator + vault +
-#      external-secrets, database + app-dev, jenkins + image-updater (last)
+#      external-secrets, database + app-dev + app-staging + app-prod,
+#      jenkins + image-updater (last)
 #   6. Wait for the Applications up to vault + external-secrets
 #   7. Vault                          - scripts/vault-init.sh: initialize,
 #      unseal, configure, write the database passwords. It must run HERE:
-#      the Application "database" (next wave) gets its role passwords from
-#      Vault through ESO, and its Cluster is applied only after those
-#      Secrets exist. If the first sync of "database" already gave up while
-#      Vault was not ready, one new sync is requested.
-#   8. Wait for the rest (database, app-dev, jenkins, image-updater, root)
+#      the Applications "database", "app-dev", "app-staging", "app-prod"
+#      (next wave) get their database logins from Vault through ESO, and
+#      their Cluster / Deployments are applied only after those Secrets
+#      exist. If a first sync already gave up while Vault was not ready, one
+#      new sync is requested.
+#   8. Wait for the rest (database, app-dev, app-staging, app-prod, jenkins,
+#      image-updater, root)
 # Afterwards (once, needs an admin login to ArgoCD): scripts/create-ci-token.sh
 # - the token of the ArgoCD user "ci" for the Jenkins pipeline. ArgoCD makes
 # it, so it can only exist after ArgoCD runs; Jenkins starts without it.
@@ -35,7 +38,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 APPS_BEFORE_VAULT=(cluster-base cnpg-operator vault external-secrets)   # in sync-wave order
-APPS_AFTER_VAULT=(database app-dev jenkins image-updater root)          # root is Healthy only when all children are
+APPS_AFTER_VAULT=(database app-dev app-staging app-prod jenkins image-updater root)   # root is Healthy only when all children are
 TIMEOUT=900                                                             # seconds for steps 6-8 together
 
 for tool in kubectl helm argocd curl jq openssl vault; do
@@ -85,14 +88,17 @@ for app in "${APPS_BEFORE_VAULT[@]}"; do wait_app "$app"; done
 echo "==> 7/8 Vault: initialize/unseal/configure, database passwords (scripts/vault-init.sh)"
 bash scripts/vault-init.sh
 # ArgoCD does not retry an automated sync that failed for the same Git
-# revision. If "database" failed while Vault was not ready, request one new
-# sync (the same "operation" field the argocd CLI sets).
-phase="$(kubectl get application database -n argocd -o jsonpath='{.status.operationState.phase}' 2>/dev/null || true)"
-if [[ "$phase" == "Failed" || "$phase" == "Error" ]]; then
-  echo "    Application database: last sync $phase (Vault was not ready yet) - requesting a new sync"
-  kubectl patch application database -n argocd --type merge \
-    -p '{"operation":{"initiatedBy":{"username":"deploy-all.sh"},"sync":{}}}' >/dev/null
-fi
+# revision. If one of the Applications that read Vault (through ESO) failed
+# while Vault was not ready, request one new sync (the same "operation" field
+# the argocd CLI sets).
+for app in database app-dev app-staging app-prod; do
+  phase="$(kubectl get application "$app" -n argocd -o jsonpath='{.status.operationState.phase}' 2>/dev/null || true)"
+  if [[ "$phase" == "Failed" || "$phase" == "Error" ]]; then
+    echo "    Application $app: last sync $phase (Vault was not ready yet) - requesting a new sync"
+    kubectl patch application "$app" -n argocd --type merge \
+      -p '{"operation":{"initiatedBy":{"username":"deploy-all.sh"},"sync":{}}}' >/dev/null
+  fi
+done
 
 echo "==> 8/8 Waiting for the remaining Applications"
 for app in "${APPS_AFTER_VAULT[@]}"; do wait_app "$app"; done
@@ -103,6 +109,8 @@ Everything is deployed and managed by ArgoCD.
   ArgoCD UI : http://argocd.192.168.0.122.nip.io/
   Jenkins   : http://jenkins.192.168.0.122.nip.io/
   App (dev) : http://app-dev.192.168.0.122.nip.io/
+  App (stg) : http://app-staging.192.168.0.122.nip.io/
+  App (prod): http://app-prod.192.168.0.122.nip.io/
 Vault is initialized. Keep a second copy of security/secrets/vault-init.json.
 After every VM boot: bash scripts/vault-unseal.sh
 Next (once): the ArgoCD token for Jenkins

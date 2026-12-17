@@ -2,6 +2,11 @@
 #
 # Used by the ArgoCD Application "app-dev" (argocd/apps/app-dev.yaml), on top
 # of values.yaml. Only what differs from the defaults is here.
+# The three environments side by side:
+#               backend      frontend (HPA)   resources        database login
+#   dev         1 replica    2-3 pods         defaults         app_dev
+#   staging     1 replica    2-3 pods         defaults         app_staging
+#   prod        2 replicas   2-4 pods         backend bigger   app_prod
 # Offline check (WSL laptop):
 #   helm template gitops-galaxy charts/gitops-galaxy -n app-dev \
 #     -f charts/gitops-galaxy/values-dev.yaml -f charts/gitops-galaxy/values-dev-images.yaml
@@ -21,6 +26,14 @@ frontend:
 ingress:
   enabled: true
   host: app-dev.192.168.0.122.nip.io
+
+# Database login of dev, from Vault (templates/database-login.yaml): Vault
+# role app-dev reads ONLY gitops-galaxy/dev/* (vault/policies/app-dev.hcl).
+database:
+  enabled: true
+  secretName: gitops-galaxy-db-dev
+  vaultRole: app-dev
+  vaultPath: gitops-galaxy/dev/database
 
 # PruneLast demo, dev only. scripts/demo/argocd-prune-last.sh switches the
 # generation between "a" and "b" in a commit; keep the line format as it is.

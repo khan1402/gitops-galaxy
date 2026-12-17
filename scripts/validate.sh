@@ -33,6 +33,11 @@
 #      waves); pg_hba first-match simulation with the operator's own template
 #      (downloaded at the deployed operator version); self-tests that both
 #      checks fail on known-bad changes
+#  10. Environments (Group 5): app-dev/staging/prod Applications match app-dev's
+#      settings; each environment's ESO objects use ITS Vault role, ServiceAccount
+#      and path only (checked against vault-init.sh and vault/policies/); the
+#      worst case fits each namespace quota; the Image Updater watches only
+#      app-dev; self-tests with known-bad changes
 # Needs network access to download schemas and the pinned charts (read only).
 # Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform;
 # vault; groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
@@ -93,18 +98,31 @@ fi
 section "2. Helm chart charts/gitops-galaxy"
 CHART=charts/gitops-galaxy
 # Each entry: the values files given after values.yaml ("" = defaults only).
-# app-dev uses values-dev.yaml + values-dev-images.yaml, like the Application.
-for values in "" "values-dev.yaml values-dev-images.yaml" ci/image-version-values.yaml \
+# app-<env> uses values-<env>.yaml + values-<env>-images.yaml, like the Application.
+# The ESO kinds (SecretStore, ExternalSecret) are skipped here; section 4
+# checks them strictly against the CRDs of the pinned ESO chart.
+for values in "" "values-dev.yaml values-dev-images.yaml" "values-staging.yaml values-staging-images.yaml" \
+              "values-prod.yaml values-prod-images.yaml" ci/image-version-values.yaml \
               ci/resources-values.yaml ci/env-values.yaml ../../scripts/demo/helm-demo-values.yaml; do
   args=(); name="defaults"
   for f in $values; do args+=(-f "$CHART/$f"); done
   [[ -n "$values" ]] && name="$values"
   try "helm lint --strict ($name)" helm lint --strict --quiet "$CHART" "${args[@]}"
   helm template gitops-galaxy "$CHART" -n app-dev "${args[@]}" > "$TMP/chart.yaml"
-  try "kubeconform chart render ($name)" kconform "$TMP/chart.yaml"
+  try "kubeconform chart render ($name)" kconform -skip SecretStore,ExternalSecret "$TMP/chart.yaml"
 done
-helm template gitops-galaxy "$CHART" -n app-dev -f "$CHART/values-dev.yaml" \
-  -f "$CHART/values-dev-images.yaml" --skip-tests > "$TMP/app-dev.yaml"
+# The renders exactly as the three Applications deploy them (namespace, values files).
+for env in dev staging prod; do
+  helm template gitops-galaxy "$CHART" -n "app-$env" -f "$CHART/values-$env.yaml" \
+    -f "$CHART/values-$env-images.yaml" --skip-tests > "$TMP/app-$env.yaml"
+done
+# The defaults (and so the helm-demo release) must not contain the ESO
+# objects: helm-demo has no Vault role.
+no_eso_by_default() {
+  helm template gitops-galaxy "$CHART" -n helm-demo -f scripts/demo/helm-demo-values.yaml > "$TMP/helm-demo.yaml"
+  ! grep -qE '^kind: (SecretStore|ExternalSecret|ServiceAccount)$' "$TMP/helm-demo.yaml"
+}
+try "helm-demo render (and the defaults) contain no Vault/ESO objects" no_eso_by_default
 # The image tags must come from values-dev-images.yaml (the Image Updater's file) only.
 images_from_one_file() {
   ! grep -q 'tag:' "$CHART/values-dev.yaml" \
@@ -188,6 +206,9 @@ mkdir -p "$TMP/eso-schemas"
 crd_schemas "$TMP/eso.yaml" "$TMP/eso-schemas"
 try "kubeconform database/vault-secrets.yaml (SecretStore + ExternalSecrets, schemas from the ESO $ESO_CHART_VERSION CRDs, strict)" \
   kconform -schema-location "$TMP/eso-schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" database/vault-secrets.yaml
+try "kubeconform app-dev/staging/prod renders incl. SecretStore + ExternalSecret (ESO CRD schemas, strict)" \
+  kconform -schema-location default -schema-location "$TMP/eso-schemas/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json" \
+    "$TMP/app-dev.yaml" "$TMP/app-staging.yaml" "$TMP/app-prod.yaml"
 # pinned_in <file> <version>: the Application pins exactly the version checked here.
 pinned_in() { grep -qE "^\s+targetRevision: $2\s*$" "$1"; }
 pinned_all() {
@@ -247,6 +268,8 @@ PY
 }
 if python3 -c 'import yaml' 2>/dev/null; then
   try "Pod Security restricted: vault + external-secrets pods" restricted "$TMP/vault.yaml" "$TMP/eso.yaml"
+  try "Pod Security restricted: app-dev/staging/prod pods (incl. the Secret volume + fsGroup)" \
+    restricted "$TMP/app-dev.yaml" "$TMP/app-staging.yaml" "$TMP/app-prod.yaml"
 fi
 
 # --- 5. AppProject fences ---------------------------------------------------------------
@@ -290,7 +313,10 @@ sys.exit(1 if errors else 0)
 PY
 }
 if python3 -c 'import yaml' 2>/dev/null; then
-  try "gitops-galaxy <- app-dev chart render" fence argocd/projects/gitops-galaxy.yaml app-dev "$TMP/app-dev.yaml"
+  for env in dev staging prod; do
+    try "gitops-galaxy <- app-$env chart render (incl. ServiceAccount, SecretStore, ExternalSecret)" \
+      fence argocd/projects/gitops-galaxy.yaml "app-$env" "$TMP/app-$env.yaml"
+  done
   try "platform <- cnpg-operator chart render" fence argocd/projects/platform.yaml database "$TMP/cnpg-operator.yaml"
   try "platform <- cluster chart render + test Job + SA + vault-secrets.yaml" \
     fence argocd/projects/platform.yaml database "$TMP/cnpg-cluster.yaml" database/vault-secrets.yaml
@@ -599,7 +625,7 @@ try "ci/gitops.sh: reads, ignoreTags + spec.info commits, rollback = 2 commits (
 # --- Live (optional) ---------------------------------------------------------------------
 if [[ "${1:-}" == "--live" ]]; then
   section "Live, read-only (kubectl/argocd connected to the cluster)"
-  for demo in argocd-status.sh argocd-rbac.sh db-status.sh db-secrets.sh image-updater-status.sh jenkins-status.sh; do
+  for demo in argocd-status.sh argocd-rbac.sh db-status.sh db-secrets.sh envs-status.sh image-updater-status.sh jenkins-status.sh; do
     try "scripts/demo/$demo" bash "scripts/demo/$demo"
   done
 fi
@@ -965,6 +991,198 @@ if python3 -c 'import yaml' 2>/dev/null; then
     consistency_mutations
 else
   skip "database secrets checks: python3 with PyYAML not available"
+fi
+
+# --- 10. Three environments (Group 5, step 5d) --------------------------------------------
+section "10. Environments dev / staging / prod: Applications, Vault access, quotas"
+# envs_consistent <imageupdater-file> <env>|<render>|<application-file>|<images-file> ...
+# For each environment, as ArgoCD, ESO and Vault will use the files:
+#   - Application app-<env>: project gitops-galaxy, namespace app-<env>, the
+#     chart, release name gitops-galaxy, values-<env>.yaml then
+#     values-<env>-images.yaml, the SAME syncPolicy / ignoreDifferences as
+#     app-dev, the two spec.info lines Jenkins fills
+#   - render: APP_ENVIRONMENT=<env>, Ingress host app-<env>.192.168.0.122.nip.io,
+#     one version for both images (strict X.Y.Z)
+#   - Vault access: ServiceAccount = ROLE_SERVICE_ACCOUNT of vault-init.sh;
+#     SecretStore role = app-<env> = the namespace (vault-init.sh binds role
+#     <name> to namespace <name>), audience = ROLE_AUDIENCE, same Vault address
+#     as database/vault-secrets.yaml; the ExternalSecret reads ONE path,
+#     gitops-galaxy/<env>/database, which vault/policies/app-<env>.hcl allows -
+#     and that policy allows NO other environment's path
+#   - ExternalSecret: Owner / Retain / template basic-auth / 1m / 5 keys;
+#     target Secret = the Secret the backend mounts and reads; waves -2/-1/0
+#   - quota: worst case (HPA maximum + 1 surge pod per Deployment + the hook
+#     Job) fits the namespace ResourceQuota (manifests/namespaces/quotas.yaml)
+#   - the ImageUpdater watches ONLY app-dev and writes ONLY values-dev-images.yaml
+envs_consistent() {
+  python3 - "$@" <<'PY'
+import fnmatch, os, re, sys, yaml
+iu_file, specs = sys.argv[1], sys.argv[2:]
+errors = []
+def err(m): errors.append(m)
+def cpu(v): v = str(v); return float(v[:-1]) / 1000 if v.endswith("m") else float(v)
+def mem(v):
+    v = str(v); units = {"Ki": 1 / 1024, "Mi": 1, "Gi": 1024}
+    for u, f in units.items():
+        if v.endswith(u): return float(v[:-2]) * f
+    return float(v) / (1024 * 1024)
+wave = lambda o: (o["metadata"].get("annotations") or {}).get("argocd.argoproj.io/sync-wave", "0")
+init_sh = open("scripts/vault-init.sh").read()
+audience = re.search(r"^ROLE_AUDIENCE=(\S+)", init_sh, re.M).group(1)
+sa_name = re.search(r"^ROLE_SERVICE_ACCOUNT=(\S+)", init_sh, re.M).group(1)
+db_store = next(d for d in yaml.safe_load_all(open("database/vault-secrets.yaml")) if d and d["kind"] == "SecretStore")
+vault_server = db_store["spec"]["provider"]["vault"]["server"]
+quotas = {d["metadata"]["namespace"]: d["spec"]["hard"] for d in yaml.safe_load_all(open("manifests/namespaces/quotas.yaml"))
+          if d and d["kind"] == "ResourceQuota"}
+dev_app = yaml.safe_load(open("argocd/apps/app-dev.yaml"))["spec"]
+envs = [s.split("|")[0] for s in specs]
+for spec in specs:
+    env, render, app_file, images_file = spec.split("|")
+    ns = f"app-{env}"
+    # Application
+    app = yaml.safe_load(open(app_file))
+    a = app["spec"]
+    if app["metadata"]["name"] != ns: err(f"{app_file}: name {app['metadata']['name']}")
+    if a["project"] != "gitops-galaxy" or a["destination"]["namespace"] != ns:
+        err(f"{app_file}: project/namespace {a['project']}/{a['destination']['namespace']}")
+    if a["source"]["path"] != "charts/gitops-galaxy" or a["source"]["helm"]["releaseName"] != "gitops-galaxy":
+        err(f"{app_file}: source {a['source']}")
+    if a["source"]["helm"]["valueFiles"] != [f"values-{env}.yaml", f"values-{env}-images.yaml"]:
+        err(f"{app_file}: valueFiles {a['source']['helm']['valueFiles']}")
+    if a.get("syncPolicy") != dev_app["syncPolicy"] or a.get("ignoreDifferences") != dev_app["ignoreDifferences"]:
+        err(f"{app_file}: syncPolicy / ignoreDifferences differ from app-dev")
+    if [i["name"] for i in a.get("info", [])] != ["Pipeline build", "Pipeline result"]:
+        err(f"{app_file}: spec.info names {[i['name'] for i in a.get('info', [])]}")
+    # images file
+    im = yaml.safe_load(open(images_file))
+    tags = {im["backend"]["image"]["tag"], im["frontend"]["image"]["tag"]}
+    if len(tags) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+", next(iter(tags))):
+        err(f"{images_file}: tags {tags} (one strict X.Y.Z version for both)")
+    # render
+    docs = [d for d in yaml.safe_load_all(open(render)) if d]
+    by = lambda k: [d for d in docs if d["kind"] == k]
+    deps = {d["metadata"]["name"]: d for d in by("Deployment")}
+    be = deps["gitops-galaxy-backend"]["spec"]["template"]["spec"]
+    be_env = {e["name"]: e for e in be["containers"][0].get("env", [])}
+    if be_env.get("APP_ENVIRONMENT", {}).get("value") != env: err(f"{ns}: APP_ENVIRONMENT {be_env.get('APP_ENVIRONMENT')}")
+    hosts = [r["host"] for i in by("Ingress") for r in i["spec"]["rules"]]
+    if hosts != [f"{ns}.192.168.0.122.nip.io"]: err(f"{ns}: Ingress hosts {hosts}")
+    sas, stores, ess = by("ServiceAccount"), by("SecretStore"), by("ExternalSecret")
+    if [s["metadata"]["name"] for s in sas] != [sa_name] or sas[0].get("automountServiceAccountToken") is not False:
+        err(f"{ns}: ServiceAccount(s) {[s['metadata']['name'] for s in sas]} (want {sa_name}, no token mount)")
+    if len(stores) != 1 or len(ess) != 1:
+        err(f"{ns}: want 1 SecretStore + 1 ExternalSecret, got {len(stores)} + {len(ess)}"); continue
+    v = stores[0]["spec"]["provider"]["vault"]; k8s = v["auth"]["kubernetes"]
+    role = k8s.get("role")
+    if role != ns: err(f"{ns}: SecretStore role {role} (Vault binds role <name> to namespace <name>: want {ns})")
+    if (k8s.get("serviceAccountRef") or {}) != {"name": sa_name, "audiences": [audience]}:
+        err(f"{ns}: serviceAccountRef {k8s.get('serviceAccountRef')}")
+    if (v.get("server"), v.get("path"), v.get("version"), k8s.get("mountPath")) != (vault_server, "secret", "v2", "kubernetes"):
+        err(f"{ns}: SecretStore server/path/version/mount {v.get('server')}/{v.get('path')}/{v.get('version')}/{k8s.get('mountPath')}")
+    es = ess[0]; sp = es["spec"]; t = sp["target"]
+    paths = {d["remoteRef"]["key"] for d in sp.get("data") or []}
+    if sp.get("dataFrom"): err(f"{ns}: ExternalSecret uses dataFrom (reads more than the listed keys)")
+    if paths != {f"gitops-galaxy/{env}/database"}: err(f"{ns}: ExternalSecret reads {sorted(paths)}, want ONLY gitops-galaxy/{env}/database")
+    try:
+        policy = open(f"{os.environ.get('POLICY_DIR', 'vault/policies')}/{role}.hcl").read()
+    except OSError:
+        err(f"{ns}: no policy vault/policies/{role}.hcl"); policy = ""
+    allowed = re.findall(r'^path "([^"]+)"', policy, re.M)
+    may = lambda p: any(fnmatch.fnmatchcase(f"secret/data/{p}", g) for g in allowed)
+    for p in paths:
+        if not may(p): err(f"{ns}: policy {role} does not allow {p}")
+    for other in envs:
+        if other != env and may(f"gitops-galaxy/{other}/database"):
+            err(f"{ns}: policy {role} also allows gitops-galaxy/{other}/database")
+    if sorted(d["secretKey"] for d in sp["data"]) != sorted(["username", "password", "dbname", "host", "port"]):
+        err(f"{ns}: ExternalSecret keys {[d['secretKey'] for d in sp['data']]}")
+    if (sp.get("refreshInterval"), t.get("creationPolicy"), t.get("deletionPolicy")) != ("1m", "Owner", "Retain"):
+        err(f"{ns}: refreshInterval/creationPolicy/deletionPolicy {sp.get('refreshInterval')}/{t.get('creationPolicy')}/{t.get('deletionPolicy')}")
+    if (t.get("template") or {}).get("type") != "kubernetes.io/basic-auth": err(f"{ns}: no template with type basic-auth")
+    used = {vol["secret"]["secretName"] for vol in be.get("volumes", []) if "secret" in vol}
+    used |= {e["valueFrom"]["secretKeyRef"]["name"] for e in be_env.values() if "secretKeyRef" in (e.get("valueFrom") or {})}
+    if used != {t["name"]}: err(f"{ns}: backend reads Secrets {used}, ExternalSecret writes {t['name']}")
+    if (wave(sas[0]), wave(stores[0]), wave(es)) != ("-2", "-2", "-1"): err(f"{ns}: sync waves SA/store/ES {wave(sas[0])}/{wave(stores[0])}/{wave(es)}")
+    if any(wave(d) != "0" for d in deps.values()): err(f"{ns}: a Deployment is not in wave 0")
+    # quota: worst case
+    hpa_max = {h["spec"]["scaleTargetRef"]["name"]: h["spec"]["maxReplicas"] for h in by("HorizontalPodAutoscaler")}
+    tot = {"pods": 0, "requests.cpu": 0, "requests.memory": 0, "limits.cpu": 0, "limits.memory": 0}
+    low = dict(tot)
+    def add(target, podspec, n):
+        target["pods"] += n
+        for c in podspec["containers"] + podspec.get("initContainers", []):
+            r = c.get("resources") or {}
+            target["requests.cpu"] += n * cpu(r["requests"]["cpu"]); target["requests.memory"] += n * mem(r["requests"]["memory"])
+            target["limits.cpu"] += n * cpu(r["limits"]["cpu"]); target["limits.memory"] += n * mem(r["limits"]["memory"])
+    for name, d in deps.items():
+        surge = d["spec"]["strategy"]["rollingUpdate"]["maxSurge"]
+        base = d["spec"]["replicas"]
+        add(low, d["spec"]["template"]["spec"], base)
+        add(tot, d["spec"]["template"]["spec"], hpa_max.get(name, base) + int(surge))
+    for j in by("Job"):
+        add(tot, j["spec"]["template"]["spec"], 1)
+    q = quotas[ns]
+    limit = {"pods": float(q["pods"]), "requests.cpu": cpu(q["requests.cpu"]), "requests.memory": mem(q["requests.memory"]),
+             "limits.cpu": cpu(q["limits.cpu"]), "limits.memory": mem(q["limits.memory"])}
+    fmt = lambda d: f"pods {d['pods']:.0f}, requests {d['requests.cpu'] * 1000:.0f}m/{d['requests.memory']:.0f}Mi, limits {d['limits.cpu'] * 1000:.0f}m/{d['limits.memory']:.0f}Mi"
+    print(f"    {ns}: normal {fmt(low)}")
+    print(f"    {ns}: worst  {fmt(tot)}  (quota {fmt(limit)})")
+    for k in tot:
+        if tot[k] > limit[k] + 1e-9: err(f"{ns}: worst case {k} {tot[k]:g} > quota {limit[k]:g}")
+# Image Updater scope
+iu = yaml.safe_load(open(iu_file))["spec"]
+patterns = [r["namePattern"] for r in iu["applicationRefs"]]
+target = iu["writeBackConfig"]["gitConfig"]["writeBackTarget"]
+if patterns != ["app-dev"]: err(f"ImageUpdater applicationRefs {patterns}, want only app-dev")
+if not target.endswith("/values-dev-images.yaml"): err(f"ImageUpdater writes {target}")
+for e in errors:
+    print("   ", e)
+sys.exit(1 if errors else 0)
+PY
+}
+env_specs() {   # the arguments of envs_consistent for the real files
+  local env
+  for env in dev staging prod; do
+    printf '%s\n' "$env|$TMP/app-$env.yaml|argocd/apps/app-$env.yaml|$CHART/values-$env-images.yaml"
+  done
+}
+if python3 -c 'import yaml' 2>/dev/null; then
+  mapfile -t ENV_SPECS < <(env_specs)
+  try "app-dev/staging/prod: Applications, versions, Vault role/SA/path/policy, ESO settings, quota worst case, Image Updater only app-dev" \
+    envs_consistent argocd/image-updater/app-dev.yaml "${ENV_SPECS[@]}"
+  # Self-tests: each change below must make the check FAIL.
+  # render_with <env> <out> <sed-expression on values-<env>.yaml>
+  render_with() {
+    sed "$3" "$CHART/values-$1.yaml" > "$TMP/mut-values.yaml"
+    helm template gitops-galaxy "$CHART" -n "app-$1" -f "$TMP/mut-values.yaml" \
+      -f "$CHART/values-$1-images.yaml" --skip-tests > "$2"
+  }
+  # expect_fail <label> <envs_consistent arguments...>
+  expect_fail() {
+    local label="$1"; shift
+    if envs_consistent "$@" >/dev/null; then echo "    not detected: $label"; return 1; fi
+  }
+  env_mutations() {
+    local spec_staging spec_prod
+    spec_staging="staging|$TMP/m-staging.yaml|argocd/apps/app-staging.yaml|$CHART/values-staging-images.yaml"
+    spec_prod="prod|$TMP/m-prod.yaml|argocd/apps/app-prod.yaml|$CHART/values-prod-images.yaml"
+    render_with staging "$TMP/m-staging.yaml" 's#vaultPath: gitops-galaxy/staging/database#vaultPath: gitops-galaxy/prod/database#'
+    expect_fail "staging reads the prod path" argocd/image-updater/app-dev.yaml "${ENV_SPECS[0]}" "$spec_staging" "${ENV_SPECS[2]}" || return 1
+    render_with staging "$TMP/m-staging.yaml" 's#vaultRole: app-staging#vaultRole: app-prod#'
+    expect_fail "staging uses the Vault role app-prod" argocd/image-updater/app-dev.yaml "${ENV_SPECS[0]}" "$spec_staging" "${ENV_SPECS[2]}" || return 1
+    render_with prod "$TMP/m-prod.yaml" 's#maxReplicas: 4#maxReplicas: 9#'
+    expect_fail "prod HPA beyond the quota" argocd/image-updater/app-dev.yaml "${ENV_SPECS[0]}" "${ENV_SPECS[1]}" "$spec_prod" || return 1
+    sed 's#namePattern: app-dev#namePattern: "app-*"#' argocd/image-updater/app-dev.yaml > "$TMP/m-iu.yaml"
+    expect_fail "Image Updater watching app-*" "$TMP/m-iu.yaml" "${ENV_SPECS[@]}" || return 1
+    # A widened policy - on a copy of vault/policies/, never the real files.
+    mkdir -p "$TMP/policies"; cp vault/policies/*.hcl "$TMP/policies/"
+    printf '\npath "secret/data/gitops-galaxy/prod/*" {\n  capabilities = ["read"]\n}\n' >> "$TMP/policies/app-staging.hcl"
+    POLICY_DIR="$TMP/policies" expect_fail "policy app-staging widened to prod" argocd/image-updater/app-dev.yaml "${ENV_SPECS[@]}"
+  }
+  try "self-test: the environment check FAILS for staging->prod path, role app-prod in staging, prod over quota, Image Updater on app-*, widened policy" \
+    env_mutations
+else
+  skip "environment checks: python3 with PyYAML not available"
 fi
 
 section "Summary"

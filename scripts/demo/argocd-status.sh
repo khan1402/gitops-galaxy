@@ -28,7 +28,7 @@ need kubectl argocd curl jq git
 NS=argocd
 UI="http://argocd.192.168.0.122.nip.io"
 REPO="https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git"
-APPS=(cluster-base cnpg-operator vault external-secrets database app-dev jenkins image-updater)
+APPS=(cluster-base cnpg-operator vault external-secrets database app-dev app-staging app-prod jenkins image-updater)
 REFRESH_WAIT=40     # max seconds to wait for ArgoCD to fetch a brand-new commit
 
 step "Web UI through the Ingress: $UI"

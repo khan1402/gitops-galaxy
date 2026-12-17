@@ -137,11 +137,12 @@ configs:
       p, role:gitops-galaxy-readonly, logs, get, gitops-galaxy/*, allow
       p, role:gitops-galaxy-readonly, projects, get, gitops-galaxy, allow
       g, developer, role:gitops-galaxy-readonly
-      # image-updater: read and update the gitops-galaxy applications (the
-      # rights the Image Updater needs to change an application's images),
-      # nothing else - no sync, no delete, no other project.
-      p, role:image-updater, applications, get, gitops-galaxy/*, allow
-      p, role:image-updater, applications, update, gitops-galaxy/*, allow
+      # image-updater: read and update ONLY app-dev (the rights the Image
+      # Updater needs to change an application's images), nothing else - no
+      # sync, no delete, not app-staging / app-prod (their versions come only
+      # from the Jenkins promotion), no other project.
+      p, role:image-updater, applications, get, gitops-galaxy/app-dev, allow
+      p, role:image-updater, applications, update, gitops-galaxy/app-dev, allow
       g, image-updater, role:image-updater
       # ci (Jenkins pipeline): read, refresh (= get) and sync the
       # gitops-galaxy applications, and read/refresh the root app so a

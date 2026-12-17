@@ -1,7 +1,7 @@
 # gitops-galaxy.yaml - AppProject "gitops-galaxy": the application itself.
 #
 # Applied by the root Application (argocd/root-app.yaml), sync-wave -1.
-# Used by the Applications app-dev (now) and app-staging / app-prod (later).
+# Used by the Applications app-dev, app-staging and app-prod.
 # The ArgoCD user "developer" gets read-only access to exactly this project
 # (argocd/install/values.yaml, configs.rbac).
 #
@@ -38,6 +38,13 @@ spec:
     - { group: autoscaling, kind: HorizontalPodAutoscaler }
     - { group: networking.k8s.io, kind: Ingress }
     - { group: batch, kind: Job }    # release-check (Helm post-upgrade hook = ArgoCD PostSync)
+    # Database login from Vault (templates/database-login.yaml, Group 5):
+    # the identity ESO logs in with, where/how to read Vault, and what to
+    # read. The Secret itself is made by ESO, not ArgoCD, so Secret is NOT
+    # listed - ArgoCD can never write a Secret into the app namespaces.
+    - { group: "", kind: ServiceAccount }
+    - { group: external-secrets.io, kind: SecretStore }
+    - { group: external-secrets.io, kind: ExternalSecret }
     # Pod (+ ReplicaSet): the pods are never in Git - Kubernetes creates them
     # from the Deployments/Jobs. They must still be allowed here: ArgoCD v3.6.6
     # adds a child resource to the Application's resource tree only if the

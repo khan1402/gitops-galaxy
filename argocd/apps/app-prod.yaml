@@ -1,0 +1,86 @@
+# app-prod.yaml - ArgoCD Application "app-prod": the app in the prod environment.
+#
+# Created by the root Application from Git (argocd/root-app.yaml).
+# Deploys the same Helm chart as app-dev (charts/gitops-galaxy) with
+# values-prod.yaml + values-prod-images.yaml into the namespace app-prod.
+# Versions arrive here only by promotion from staging: the Jenkins pipeline
+# writes values-prod-images.yaml (step 5e). The ArgoCD Image Updater does not
+# watch this Application (argocd/image-updater/app-dev.yaml: app-dev only).
+#
+# The sync settings are the same as app-dev's; see argocd/apps/app-dev.yaml
+# for the review requirement behind each one.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: app-prod
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: gitops-galaxy
+  annotations:
+    argocd.argoproj.io/sync-wave: "2"     # after cluster-base (namespace + quota)
+spec:
+  # Requirement: the CI/CD pipeline manages this Application resource.
+  # Jenkins rewrites the two values below after every pipeline run and
+  # commits them to Git (ci/gitops.sh record); the root app then applies the
+  # changed Application. ArgoCD shows them in the UI (app details -> Info)
+  # and in "argocd app get app-prod". Jenkins finds the lines by their
+  # "name:" - keep the format (name line, then value line).
+  info:
+    - name: Pipeline build
+      value: "none yet"
+    - name: Pipeline result
+      value: "start version 1.0.11 (copied from app-dev)"
+  # Requirement: app deployed through an AppProject that limits source,
+  # destinations and resource kinds (argocd/projects/gitops-galaxy.yaml).
+  project: gitops-galaxy
+  source:
+    repoURL: https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
+    targetRevision: main
+    path: charts/gitops-galaxy
+    helm:
+      releaseName: gitops-galaxy        # object names gitops-galaxy-frontend, -backend, ...
+      valueFiles:
+        - values-prod.yaml              # on top of the chart's values.yaml
+        - values-prod-images.yaml       # image tags, written by Jenkins only (last = wins)
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: app-prod
+  # Requirement: ArgoCD must not fight the HorizontalPodAutoscaler. The HPA
+  # changes the frontend's replica count at runtime; without this, every
+  # scale-up would show as OutOfSync and self-heal would scale it back.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      name: gitops-galaxy-frontend
+      jsonPointers:
+        - /spec/replicas
+  syncPolicy:
+    # Requirement: automated sync - a commit to main is deployed without any
+    # manual step (Git checked every ~30 s, timeout.reconciliation).
+    automated:
+      # Requirement: prune - a resource removed from Git is deleted from the
+      # cluster.
+      prune: true
+      # Requirement: self-heal / drift correction - a manual change in the
+      # cluster is reverted to the Git state.
+      selfHeal: true
+    syncOptions:
+      # Requirement: safe pruning order - deletions run in a last, separate
+      # step, after all other resources are applied and Healthy (the new
+      # pods run before what the old pods used is removed).
+      - PruneLast=true
+      # Requirement: efficient sync - only resources that are OutOfSync are
+      # applied, not the whole chart (a drift fix touches only the drifted object).
+      - ApplyOutOfSyncOnly=true
+      # Requirement: the ignoreDifferences above also hold DURING a sync:
+      # when the frontend Deployment is applied, the live replica count (set
+      # by the HPA) is kept instead of being reset to the chart's value.
+      - RespectIgnoreDifferences=true
+    # Requirement: resilience - a failed sync (e.g. a temporary API error) is
+    # retried: after 5 s, 10 s, 20 s, 40 s, 60 s (factor 2, at most 1 min).
+    retry:
+      limit: 5
+      backoff:
+        duration: 5s
+        factor: 2
+        maxDuration: 1m

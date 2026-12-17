@@ -1,0 +1,47 @@
+# values-prod.yaml - the PRODUCTION environment (namespace app-prod).
+#
+# Used by the ArgoCD Application "app-prod" (argocd/apps/app-prod.yaml), on
+# top of values.yaml. Only what differs from the defaults is here.
+# Offline check (WSL laptop):
+#   helm template gitops-galaxy charts/gitops-galaxy -n app-prod \
+#     -f charts/gitops-galaxy/values-prod.yaml -f charts/gitops-galaxy/values-prod-images.yaml
+#
+# Prod is a bit bigger than dev/staging: 2 backend pods (one can be replaced
+# while the other serves), more memory for the backend, up to 4 frontend pods.
+# Worst case in the namespace (HPA at maximum + one extra pod per Deployment
+# during a rolling update + the release-check Job):
+#   requests 1000m CPU / 1280Mi, limits 4200m CPU / 2560Mi
+# which fits the app-prod ResourceQuota (1500m / 2Gi requests, 5 CPU / 3Gi
+# limits, manifests/namespaces/quotas.yaml). scripts/validate.sh checks this.
+
+environment: prod
+
+# Image versions: NOT here. They are in values-prod-images.yaml, written only
+# by the Jenkins pipeline (promotion from staging).
+
+backend:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 150m
+      memory: 192Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+
+frontend:
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 4
+
+ingress:
+  enabled: true
+  host: app-prod.192.168.0.122.nip.io
+
+# Database login of prod, from Vault (templates/database-login.yaml): Vault
+# role app-prod reads ONLY gitops-galaxy/prod/* (vault/policies/app-prod.hcl).
+database:
+  enabled: true
+  secretName: gitops-galaxy-db-prod
+  vaultRole: app-prod
+  vaultPath: gitops-galaxy/prod/database

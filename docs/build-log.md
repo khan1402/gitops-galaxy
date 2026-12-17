@@ -1329,6 +1329,110 @@ before the next; a VM snapshot is taken between steps):
   lines, and evaluates 14 connections first-match; it stops if the template
   changes shape.
 
+### Step 5c - Problem / Fix (live)
+- **Problem:** the byte compare of old and new password Secrets showed
+  staging/prod as DIFFERENT. **Cause:** the old create-secrets.sh wrote
+  `openssl rand -hex 24` output with its trailing newline (`--from-file`);
+  vault-init.sh's `$(...)` dropped the newline on import. CloudNativePG
+  trims whitespace from a role password (`TrimSpace`), so PostgreSQL never
+  had the newline - the passwords were equal all along. **Fix:** none needed;
+  the code that wrote the newline is gone (5c), and the compare without the
+  newline showed SAME.
+
+### Step 5d - Did
+- **Starting point (read before the change):** the app-dev backend had NO
+  database connection - no Secret, no environment variables, no driver in
+  app/backend/requirements.txt (the app has no database code). The
+  namespaces app-staging / app-prod already existed (cluster-base) with Pod
+  Security restricted, ResourceQuota and LimitRange like app-dev. App Ingress
+  hosts come from the chart (only app-dev existed). The gitops-galaxy
+  AppProject already listed all three destinations.
+- **Chart:** new `database` values block (off by default) and
+  templates/database-login.yaml: ServiceAccount eso-vault + SecretStore
+  `vault` (wave -2), ExternalSecret `gitops-galaxy-db-<env>` (wave -1).
+  The backend gets PGHOST/PGPORT/PGDATABASE/PGUSER from the Secret
+  (secretKeyRef), the password only as a mounted file
+  (`DATABASE_PASSWORD_FILE=/var/run/secrets/database/password`, mode 0440,
+  pod fsGroup 10001).
+- **values-staging.yaml / values-prod.yaml** (new), **values-dev.yaml**
+  (database block): replicas, HPA, resources (prod bigger), Ingress host,
+  environment, DB Secret name, Vault role, Vault path.
+  **values-staging-images.yaml / values-prod-images.yaml** (new): 1.0.11,
+  the version app-dev ran; written only by Jenkins from 5e.
+- **argocd/apps/app-staging.yaml, app-prod.yaml** (new): copies of app-dev
+  (same sync policy, ignoreDifferences, spec.info names).
+- **AppProject gitops-galaxy:** + ServiceAccount, SecretStore, ExternalSecret.
+- **ArgoCD RBAC:** role image-updater get+update only on
+  `gitops-galaxy/app-dev` (was `gitops-galaxy/*`); argocd-rbac.sh 61 → 72
+  cases (developer/ci on app-staging/app-prod, image-updater denied there).
+- **scripts/demo/envs-status.sh** (new, read-only, about 30 s).
+- **deploy-all.sh / argocd-status.sh:** app-staging, app-prod added;
+  deploy-all's one-shot re-sync after vault-init.sh covers all Applications
+  that read Vault.
+- **validate.sh:** section 2 renders all three environments (+ helm-demo has
+  no ESO objects); section 4 kubeconform of the renders with the ESO CRD
+  schemas, Pod Security check of the renders; section 5 fences per
+  environment; new section 10 (consistency, quota worst case, Image Updater
+  scope, 5 mutation self-tests); `--live` runs envs-status.sh.
+
+### Step 5d - Decisions
+- **ESO objects inside the chart** (switched on per environment), not plain
+  manifests: one template instead of three copies, rendered and checked per
+  environment like the rest of the release, owned by the same Application,
+  so sync waves order them before the Deployment. helm-demo and the ci/
+  examples keep `database.enabled: false` (no Vault role there).
+- **Rotation without restart: the password is a mounted file.** Kubernetes
+  updates a mounted Secret volume in a running pod (kubelet sync, about
+  1 min; whole folder, never subPath); a client that reads
+  DATABASE_PASSWORD_FILE on each connect gets the new password with no
+  restart and no extra component. Rejected: Reloader (another controller,
+  image, ClusterRole and quota for one feature); ESO has no restart feature;
+  a checksum annotation cannot see a Secret made at runtime. Trade-off: a
+  client that caches the password at start would still need a restart; the
+  non-secret settings (PG* variables) change only with a new pod. The
+  password is not in the environment at all (environment variables are
+  fixed at start and visible in /proc/<pid>/environ).
+- **Only the five keys a PostgreSQL client needs** (username, password,
+  dbname, host, port), same ESO settings as 5c (Owner, Retain, template,
+  1m).
+- **Secret name gitops-galaxy-db-<env>**: the environment is visible in the
+  name; new name in every namespace, so ESO never adopts an existing Secret.
+- **Sizes** (validate.sh section 10 computes them from the renders):
+
+  | namespace | normal (pods, requests, limits) | worst case: HPA max + 1 surge pod per Deployment + hook Job | quota |
+  |---|---|---|---|
+  | app-dev | 3, 300m/384Mi, 1500m/768Mi | 7, 650m/832Mi, 3200m/1664Mi | 12, 1500m/2Gi, 5/3Gi |
+  | app-staging | 3, 300m/384Mi, 1500m/768Mi | 7, 650m/832Mi, 3200m/1664Mi | same |
+  | app-prod | 4, 500m/640Mi, 2000m/1280Mi | 9, 1000m/1280Mi, 4200m/2560Mi | same |
+  | **sum** | 10, 1100m/1408Mi, 5000m/2816Mi | 23, 2300m/2944Mi, 10600m/5888Mi | |
+
+  The node has 16 vCPU / 128 GB; requests are what the scheduler reserves.
+  The quotas count no ESO object (no object-count limits), so nothing else
+  needed changing.
+- **Image Updater scope:** its ImageUpdater object already names only app-dev
+  and writes only values-dev-images.yaml (unchanged). The ArgoCD account
+  "image-updater" (unused by v1.x, which works through the Kubernetes API)
+  is narrowed to app-dev anyway, so the policy says the same.
+- **Sealed Vault:** each app namespace behaves like database in 5c - the
+  SecretStore and ExternalSecret are not Ready, the Application shows
+  Degraded, the pods keep running and the Secret is untouched (a restarted
+  pod mounts the same Secret). eso_refresh (vault-unseal.sh) loops over every
+  namespace that has a SecretStore, so app-dev/staging/prod are refreshed
+  too. With ApplyOutOfSyncOnly, a sync while sealed applies only changed
+  objects, so a new image is still rolled out; the Application stays
+  Degraded until unseal (expected from the sync options, not yet tested live).
+
+### Step 5d - Problem / Fix (offline)
+- **Problem:** section 2's plain kubeconform cannot check the new ESO kinds
+  (no schema in the default catalog). **Fix:** `-skip SecretStore,ExternalSecret`
+  there; section 4 checks the same renders strictly with the schemas from the
+  pinned ESO chart's CRDs.
+- **Problem:** a first draft of the policy self-test appended a line to the
+  REAL vault/policies/app-staging.hcl and restored it afterwards - an
+  interrupted run would have left a widened policy in Git. **Fix:** the
+  check reads the policies from POLICY_DIR; the self-test uses a copy in
+  $TMP.
+
 ## Review runbook notes
 Collected for the final README.
 - **After every VM boot: `bash scripts/vault-unseal.sh` (WSL laptop).** Vault
@@ -1343,6 +1447,8 @@ Collected for the final README.
   vault-unseal.sh asks ESO to refresh at once, so it is Healthy again within
   about a minute. (From step 5c.)
 - Database secrets demo: `bash scripts/demo/db-secrets.sh`.
+- Environments demo: `bash scripts/demo/envs-status.sh` (versions, ESO,
+  each backend's own login, Vault isolation per namespace). (From step 5d.)
 
 ---
 
@@ -1453,14 +1559,28 @@ Step 5b - Vault initialized, configured, first secrets:
 - [x] Committed as e65cd2a
 
 Step 5c - database passwords from Vault via ESO, managed roles, pg_hba:
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (51 PASS, incl. section 9)
-- [ ] WSL: before the push: pod galaxy-db-1 RESTARTS/AGE noted; Vault unsealed (`bash scripts/demo/vault-status.sh` → PASS)
-- [ ] WSL: `kubectl apply -f argocd/projects/platform.yaml` (whitelist first), then push
-- [ ] WSL: Application database Synced/Healthy; SecretStore vault Ready; 3 ExternalSecrets SecretSynced; 3 Secrets galaxy-db-role-app-* (basic-auth); test Job PASS
-- [ ] WSL: new and old Secrets hold the same password (cmp, nothing printed) for dev/staging/prod
-- [ ] WSL: galaxy-db-1 not restarted; Cluster managedRolesStatus: 3 reconciled, cannotReconcile empty
-- [ ] WSL: `bash scripts/demo/db-secrets.sh` → RESULT: PASS (own DB OK, cross logins refused by pg_hba, CONNECT false)
-- [ ] WSL: Cluster spec no longer names the old Secrets; deleted galaxy-db-app-staging, galaxy-db-app-prod, galaxy-db-app; db-secrets.sh + db-test-job.sh PASS again
-- [ ] WSL: sealed-Vault test: delete pod vault-0 → Secrets unchanged (same resourceVersion), database Degraded, logins still work; `bash scripts/vault-unseal.sh` → database Healthy within ~1 min, db-secrets.sh PASS
-- [ ] WSL: Group 1-4 still fine: argocd-status.sh, argocd-rbac.sh, db-status.sh, db-test-job.sh, db-persistence.sh, vault-status.sh → PASS
-- [ ] Proxmox: VM snapshot `group5c-done`
+- [x] WSL: `bash scripts/validate.sh` → RESULT: PASS (51 PASS, incl. section 9). Vault was sealed after a VM/minikube restart; vault-unseal.sh fixed it ("no SecretStores in the cluster yet" at that time)
+- [x] WSL: before the push: pod galaxy-db-1 RESTARTS/AGE noted; Vault unsealed (`bash scripts/demo/vault-status.sh` → PASS)
+- [x] WSL: `kubectl apply -f argocd/projects/platform.yaml` (whitelist first), then push; database OutOfSync ~1 min, then Synced/Healthy
+- [x] WSL: Application database Synced/Healthy; SecretStore vault Ready; 3 ExternalSecrets SecretSynced; 3 Secrets galaxy-db-role-app-* (basic-auth, 5 keys); test Job PASS
+- [x] WSL: new and old Secrets hold the same password (cmp, nothing printed): dev same; staging/prod same after removing a trailing newline from the OLD Secrets (see Step 5c Problem / Fix)
+- [x] WSL: galaxy-db-1 not restarted; Cluster managedRolesStatus: 3 reconciled, cannotReconcile null (RESTARTS 4, same start time as before)
+- [x] WSL: `bash scripts/demo/db-secrets.sh` → RESULT: PASS (22 checks; pg_hba lines 1-5 operator, 6 sameuser, 7 reject, 8 default; cross logins "pg_hba.conf rejects connection"; CONNECT f|f|f)
+- [x] WSL: Cluster spec no longer names the old Secrets; deleted galaxy-db-app-staging, galaxy-db-app-prod, galaxy-db-app; galaxy-db-app NOT re-created; db-secrets.sh + db-test-job.sh PASS again
+- [x] WSL: sealed-Vault test: delete pod vault-0 → Secrets unchanged (same resourceVersion), database Degraded, logins still work; `bash scripts/vault-unseal.sh` (ExternalSecrets SecretSyncedError, database Synced/Degraded, db-test-job PASS while sealed) → "database: SecretStore(s) Ready / ExternalSecrets asked to sync now", LAST SYNC 0s, database Healthy; db-secrets.sh PASS
+- [x] WSL: Group 1-4 still fine: argocd-status.sh, argocd-rbac.sh, db-status.sh, db-test-job.sh, db-persistence.sh, vault-status.sh → PASS (argocd-rbac 61 cases; argocd-status after a fresh argocd login - the session had expired)
+- [x] Proxmox: VM snapshot `group5c-done`
+- [x] Committed as d9579ec
+
+Step 5d - app chart for three environments, app-staging + app-prod:
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (62 PASS, incl. section 10)
+- [ ] WSL: before: Vault unsealed (`bash scripts/demo/vault-status.sh` PASS); `kubectl get secrets -n app-dev` shows no database Secret; app-dev Synced/Healthy on 1.0.11
+- [ ] WSL: `bash scripts/install-argocd.sh` (RBAC: image-updater only app-dev) → `bash scripts/demo/argocd-rbac.sh` PASS (72 cases)
+- [ ] WSL: `kubectl apply -f argocd/projects/gitops-galaxy.yaml` (whitelist first), then push
+- [ ] WSL: app-dev: availability loop during the sync shows only HTTP 200; new backend pod has PG* + DATABASE_PASSWORD_FILE; frontend pods unchanged
+- [ ] WSL: app-staging, app-prod created by root, Synced/Healthy; pages app-staging / app-prod show 1.0.11
+- [ ] WSL: `bash scripts/demo/envs-status.sh` → RESULT: PASS (own login works, cross-env Vault path refused)
+- [ ] WSL: `bash scripts/demo/image-updater-status.sh` → PASS; only app-dev in the ImageUpdater
+- [ ] WSL: sealed test: delete pod vault-0 → app-* Degraded, pages still 200, Secrets unchanged; `bash scripts/vault-unseal.sh` refreshes app-dev/staging/prod + database → all Healthy
+- [ ] WSL: Group 1-5c still fine: argocd-status.sh (11 apps), db-secrets.sh, db-status.sh, vault-status.sh, argocd-drift.sh, jenkins-status.sh → PASS
+- [ ] Proxmox: VM snapshot `group5d-done`

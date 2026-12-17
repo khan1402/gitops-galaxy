@@ -1,0 +1,33 @@
+# values-staging.yaml - the STAGING environment (namespace app-staging).
+#
+# Used by the ArgoCD Application "app-staging" (argocd/apps/app-staging.yaml),
+# on top of values.yaml. Only what differs from the defaults is here.
+# Offline check (WSL laptop):
+#   helm template gitops-galaxy charts/gitops-galaxy -n app-staging \
+#     -f charts/gitops-galaxy/values-staging.yaml -f charts/gitops-galaxy/values-staging-images.yaml
+#
+# Staging is the last check before prod, so it runs like dev (same sizes);
+# only the version differs: staging gets a version only after it passed dev
+# (Jenkins, step 5e).
+
+environment: staging
+
+# Image versions: NOT here. They are in values-staging-images.yaml, written
+# only by the Jenkins pipeline (promotion from dev).
+
+frontend:
+  autoscaling:
+    minReplicas: 2
+    maxReplicas: 3
+
+ingress:
+  enabled: true
+  host: app-staging.192.168.0.122.nip.io
+
+# Database login of staging, from Vault (templates/database-login.yaml): Vault
+# role app-staging reads ONLY gitops-galaxy/staging/* (vault/policies/app-staging.hcl).
+database:
+  enabled: true
+  secretName: gitops-galaxy-db-staging
+  vaultRole: app-staging
+  vaultPath: gitops-galaxy/staging/database

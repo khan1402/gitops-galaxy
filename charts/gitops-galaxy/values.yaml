@@ -2,8 +2,11 @@
 #
 # Every value the templates use is listed and explained here. An environment
 # changes only what differs, in its own file, given AFTER this one:
-#   values-dev.yaml         - app-dev settings (ArgoCD Application "app-dev")
-#   values-dev-images.yaml  - app-dev image tags, written by the ArgoCD Image Updater
+#   values-<env>.yaml         - settings of dev / staging / prod (ArgoCD
+#                               Applications app-dev, app-staging, app-prod)
+#   values-dev-images.yaml    - app-dev image tags, written by the ArgoCD Image Updater
+#   values-staging-images.yaml, values-prod-images.yaml
+#                             - image tags of staging / prod, written by Jenkins
 #   ci/*.yaml               - examples for helm lint/template and the review demos
 #
 # Try it offline (WSL laptop):
@@ -129,6 +132,56 @@ backend:
     periodSeconds: 10
     timeoutSeconds: 2
     failureThreshold: 3
+
+# ---------------------------------------------------------------------------
+# Database login for the backend - from Vault, through the External Secrets
+# Operator (ESO). Off by default (the helm-demo release and the ci/ examples
+# have no Vault access); values-<env>.yaml switch it on.
+# ---------------------------------------------------------------------------
+# When enabled, the chart renders (templates/database-login.yaml):
+#   ServiceAccount eso-vault   the identity this namespace uses to log in to
+#                              Vault (no pod runs as it)
+#   SecretStore vault          how ESO reaches Vault: Kubernetes auth, Vault
+#                              role vaultRole, token audience "vault"
+#   ExternalSecret             reads vaultPath and writes the Secret secretName
+# and gives the backend container:
+#   PGHOST, PGPORT, PGDATABASE, PGUSER   from the Secret (the standard
+#                                        PostgreSQL client variables)
+#   DATABASE_PASSWORD_FILE               path of the password FILE: the
+#                                        Secret is mounted as a volume
+# The password is deliberately NOT an environment variable: Kubernetes updates
+# a mounted Secret file in the running pod after a change (about 1 min), so
+# a client that reads the file on each connect picks up a rotated password
+# without a restart. An environment variable is fixed when the container starts.
+database:
+  # -- Render the ESO objects and connect the backend to the Secret.
+  enabled: false
+  # -- Name of the Kubernetes Secret ESO writes (and the backend reads).
+  secretName: ""
+  # -- Vault Kubernetes auth role - the namespace's own role (app-<env>,
+  # scripts/vault-init.sh); Vault accepts it only from ServiceAccount
+  # eso-vault in the namespace of the same name.
+  vaultRole: ""
+  # -- Path of the login in Vault's kv engine (without "data/"), e.g.
+  # gitops-galaxy/dev/database. The role's policy allows only its own
+  # environment (vault/policies/app-<env>.hcl).
+  vaultPath: ""
+  # -- In-cluster address of Vault (vault chart: Service "vault", port 8200).
+  vaultServer: http://vault.vault.svc:8200
+  # -- Mount of the kv version 2 engine (scripts/vault-init.sh step 3).
+  vaultKvMount: secret
+  # -- Mount of the Kubernetes auth method (scripts/vault-init.sh step 4).
+  vaultAuthMount: kubernetes
+  # -- ServiceAccount ESO logs in as. Must be "eso-vault": the Vault role is
+  # bound to exactly this name.
+  serviceAccountName: eso-vault
+  # -- Token audience. Must equal the Vault roles' audience (vault-init.sh).
+  audience: vault
+  # -- How often ESO reads Vault: a rotated password reaches the Secret
+  # within this time.
+  refreshInterval: 1m
+  # -- Folder in the backend container where the Secret's keys appear as files.
+  mountPath: /var/run/secrets/database
 
 # ---------------------------------------------------------------------------
 # Frontend - FastAPI + Jinja2 web page on port 8080, calls the backend

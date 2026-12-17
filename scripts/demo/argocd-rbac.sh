@@ -15,7 +15,7 @@
 # Users:
 #   admin      built-in, role:admin - everything (only for setup)
 #   developer  role:gitops-galaxy-readonly - read-only on the gitops-galaxy project
-#   image-updater  role:image-updater - get + update on the gitops-galaxy project
+#   image-updater  role:image-updater - get + update on gitops-galaxy/app-dev only
 #              (API-key account; no token exists - Image Updater v1.x uses the
 #              Kubernetes API, see argocd/install/values.yaml)
 #   ci         role:ci - the Jenkins pipeline: get + sync on the gitops-galaxy
@@ -72,6 +72,9 @@ can no  developer delete   applications gitops-galaxy/app-dev
 can no  developer create   applications gitops-galaxy/new-app
 can no  developer create   exec         gitops-galaxy/app-dev
 can no  developer update   projects     gitops-galaxy
+can yes developer get      applications gitops-galaxy/app-staging
+can yes developer get      applications gitops-galaxy/app-prod
+can no  developer sync     applications gitops-galaxy/app-prod
 
 step "developer: nothing outside project gitops-galaxy"
 can no  developer get      applications platform/database
@@ -81,9 +84,12 @@ can no  developer get      applications secrets/vault
 can no  developer get      clusters     https://kubernetes.default.svc
 can no  developer get      repositories https://gitea.kood.tech/zeeshankhan/gitops-galaxy.git
 
-step "image-updater: get + update on project gitops-galaxy, nothing else"
+step "image-updater: get + update on app-dev only, nothing else"
 can yes image-updater get    applications gitops-galaxy/app-dev
 can yes image-updater update applications gitops-galaxy/app-dev
+can no  image-updater update applications gitops-galaxy/app-staging
+can no  image-updater update applications gitops-galaxy/app-prod
+can no  image-updater get    applications gitops-galaxy/app-prod
 can no  image-updater sync   applications gitops-galaxy/app-dev
 can no  image-updater delete applications gitops-galaxy/app-dev
 can no  image-updater create applications gitops-galaxy/new-app
@@ -95,6 +101,12 @@ can no  image-updater update projects     gitops-galaxy
 step "ci (Jenkins): get + sync on project gitops-galaxy, get on bootstrap/root + image-updater/image-updater, read 3 AppProjects - nothing else"
 can yes ci            get    applications gitops-galaxy/app-dev
 can yes ci            sync   applications gitops-galaxy/app-dev
+can yes ci            get    applications gitops-galaxy/app-staging
+can yes ci            sync   applications gitops-galaxy/app-staging
+can yes ci            get    applications gitops-galaxy/app-prod
+can yes ci            sync   applications gitops-galaxy/app-prod
+can no  ci            update applications gitops-galaxy/app-prod
+can no  ci            delete applications gitops-galaxy/app-prod
 can yes ci            get    applications bootstrap/root
 can no  ci            sync   applications bootstrap/root
 can no  ci            update applications gitops-galaxy/app-dev
