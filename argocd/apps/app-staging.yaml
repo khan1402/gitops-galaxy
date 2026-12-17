@@ -27,9 +27,9 @@ spec:
   # "name:" - keep the format (name line, then value line).
   info:
     - name: Pipeline build
-      value: "#43 version 1.0.14"
+      value: "#45 version 1.0.15"
     - name: Pipeline result
-      value: "SUCCESS: 1.0.14 live on staging (promoted from dev)"
+      value: "PROMOTING: 1.0.15 from dev (build #45)"
   # Requirement: app deployed through an AppProject that limits source,
   # destinations and resource kinds (argocd/projects/gitops-galaxy.yaml).
   project: gitops-galaxy
