@@ -1026,11 +1026,12 @@ before the next; a VM snapshot is taken between steps):
   only the version that passed dev; prod automatically after staging passes,
   pipeline parameter `PROMOTE_TO_PROD` (default true).
 - **Scope:** DB credentials per environment through Vault + ESO first
-  (5a-5e). 5f (Jenkins secrets into Vault, rotation and isolation demos) is
-  built only after 5a-5e pass live.
+  (5a-5e). 5f, decided after 5e passed live: kept light - one demo, the
+  password rotation through Vault (isolation is already shown by
+  envs-status.sh and vault-status.sh).
 - **Steps:** 5a Vault + ESO installed (empty) · 5b init/unseal/configure ·
   5c database secrets from Vault, pg_hba, managed roles · 5d chart +
-  staging/prod Applications · 5e Jenkins promotion · 5f extras.
+  staging/prod Applications · 5e Jenkins promotion · 5f password rotation demo.
 
 ### Step 5a - Did
 - Namespaces `vault` and `external-secrets` (Pod Security restricted,
@@ -1568,6 +1569,8 @@ before the next; a VM snapshot is taken between steps):
   (Progressing -> Healthy passes, rollout waits, wrong version fails in 1
   read, stays Progressing fails at the timeout with the state); self-test: a
   single-shot gate fails the test with exactly the #38 message.
+  **Verified live (build #41):** the staging gate passed after 1 s, the prod
+  gate waited 63 s for app-staging to settle after its rollout, then passed.
 - **Other single reads in the promotion path, checked:** `deploy` (also used
   by the restore) and `wait-info` already poll; deploy's PASS needs the
   Deployments Healthy, not the app health, so the HPA does not block it. The
@@ -1598,6 +1601,104 @@ before the next; a VM snapshot is taken between steps):
   used the global Git identity (a real name in a test commit). **Fix:** every
   test commit sets `-c user.name=test -c user.email=test@test`.
 
+### Step 5f - Did
+- `scripts/demo/secret-rotation.sh [dev|staging|prod] [--yes] [--no-force]`
+  (default staging; prod is refused without `--yes`). It rotates one
+  environment's database password by writing to Vault ONLY and shows the
+  whole chain on the live cluster:
+  1. **Before:** SHA-256 hashes (first 12 characters, never values) of the
+     password in Vault `secret/gitops-galaxy/<env>/database`, in
+     `database/galaxy-db-role-app-<env>`, in `app-<env>/gitops-galaxy-db-<env>`
+     and of the password FILE inside every backend pod; all must be equal
+     and the operator must be on the current Secret version, else nothing is
+     rotated. The current password logs in. Pods and the other two
+     environments' hashes are recorded.
+  2. **Rotate:** `openssl rand -hex 24 | vault kv patch -mount=secret
+     gitops-galaxy/<env>/database password=-` (root token from
+     vault-init.json through vault-lib.sh), then a `force-sync` annotation
+     on exactly the two ExternalSecrets of that environment. With
+     `--no-force` it waits for ESO's own refreshInterval (1m) instead.
+  3. **The chain**, polled every 3 s (max 150 s, 210 s with --no-force),
+     each step with its time after the Vault write: both Secrets change (new
+     resourceVersion, hash = Vault), CloudNativePG
+     `managedRolesStatus.passwordStatus.app_<env>.resourceVersion` = the new
+     Secret resourceVersion (ALTER ROLE done), the file inside the RUNNING
+     backend pod(s) changes (kubelet sync); the ExternalSecrets' refreshTime
+     before -> after.
+  4. **After:** the NEW password (piped from the Secret) logs in, the OLD
+     one is refused ("password authentication failed").
+  5. **Nothing else changed:** backend pods of all environments and the
+     PostgreSQL pod have the same UID and restartCount; the other
+     environments' hashes (Vault + both Secrets) are unchanged.
+  A "Measured" line repeats the times at the end.
+- `scripts/demo/lib.sh`: `finish` compares the run time with
+  `DEMO_TARGET_SECONDS` (default 60); secret-rotation.sh sets 180.
+- `scripts/validate.sh` section 12 (the header now also lists sections 11
+  and 12): the demo against a throw-away Vault (the pinned CLI in dev mode,
+  in memory, 127.0.0.1) and a fake kubectl that keeps a small cluster state
+  in files - "ESO" copies Vault into the Secret on the annotation (new
+  resourceVersion, in `database` also the role password and passwordStatus),
+  the pod file follows its Secret only on the 3rd read ("kubelet" delay),
+  the psql login compares the stdin password with the role's. Both fakes log
+  every command line. Checks: prod without --yes and an unknown argument
+  are refused before any kubectl/vault command; staging and `prod --yes`
+  rotate with RESULT PASS, a new 48-character password, the other
+  environments unchanged, the old password refused; no password or root
+  token in the output or on any command line; the new password reached
+  Vault through `password=-`. Self-test: a copy that passes the password as
+  `password="$(openssl rand -hex 24)"` must fail that check.
+- No manifest, chart value or Application changed in 5f.
+
+### Step 5f - Decisions
+- **Vault is the only place written.** The demo never edits a Kubernetes
+  Secret: the point is that ESO, the operator and the kubelet carry the
+  change. `kv patch` (not `kv put`) changes only the key `password`;
+  username, dbname, host and port stay.
+- **The new password is never held by the script:** openssl -> pipe ->
+  `password=-` (stdin). The new-password login reads it from the Secret
+  into a pipe (as db-secrets.sh does).
+- **The old password** must be kept to prove that it is refused - a hash
+  cannot log in. It is kept in one shell variable of the script: not
+  exported (child processes do not get it), given to psql through stdin by
+  `printf` (a bash builtin, so no process has it as an argument), `unset`
+  right after the test, never written to a file.
+- **Only the first 12 characters of a SHA-256 hash are shown.** The rotated
+  passwords are 48 random hex characters (as in vault-init.sh), so the hash
+  gives nothing usable.
+- **Force-sync on exactly two ExternalSecrets, not eso_refresh:**
+  eso_refresh annotates every SecretStore and ExternalSecret of every
+  namespace - in `database` that would also re-read dev and prod. Touching
+  only the rotated environment keeps "the others are unchanged" a real
+  check. `--no-force` shows the path without help (refreshInterval 1m,
+  database/vault-secrets.yaml and the chart value database.refreshInterval).
+- **Proof that PostgreSQL applied it:** passwordStatus.resourceVersion =
+  the new Secret resourceVersion (the operator's own record, as in
+  db-secrets.sh) plus the real logins: new works, old refused.
+- **Proof of "no restart":** UID + restartCount of the backend pods of all
+  three environments and of the PostgreSQL pod, before and after. The
+  frontend pods are left out: they have no database login, and the HPA may
+  add or remove them at any time.
+- **Start state must be consistent** (Vault = Secrets = files, operator on
+  the current Secret), else the demo stops before rotating: a half-finished
+  earlier rotation would make the measured times wrong.
+- **Time target 180 s, not 60 s:** the kubelet updates a Secret volume on
+  its own sync (about 60-90 s) and this cannot be forced. The header says so
+  and the measured times go into the checklist below.
+- **prod is refused without `--yes`**, checked before any tool or cluster is
+  contacted. A refused run changes nothing.
+- **Going back:** a rotation is always forward; running the demo again
+  rotates again. kv v2 keeps the previous version in Vault's history
+  (`vault kv rollback -version=N` would bring it back through the same
+  chain); PostgreSQL refuses it after the rotation, so it is only a record.
+  The app itself never opens a database connection (no database code); the
+  file in the pod proves what a client in the backend would read.
+
+### Step 5f - Problem / Fix (offline)
+- **Problem:** not known whether `vault kv patch` accepts `password=-`
+  (stdin) and keeps the other keys. **Fix:** checked on a throw-away
+  dev-mode Vault 2.2.2 (48 characters stored, no newline, username kept,
+  version 1 -> 2); validate.sh section 12 now checks it on every run.
+
 ## Review runbook notes
 Collected for the final README.
 - **After every VM boot: `bash scripts/vault-unseal.sh` (WSL laptop).** Vault
@@ -1618,6 +1719,10 @@ Collected for the final README.
   (9-12 min; `--version X.Y.Z` 3-5 min, `--no-prod`) and
   `bash scripts/demo/jenkins-promote-fail.sh` (staging failure, DEMO).
   After a change of the job parameters: restart Jenkins. (From step 5e.)
+- Password rotation demo: `bash scripts/demo/secret-rotation.sh` (staging,
+  about 2 min, CHANGES the staging database password; dev with `dev`; prod
+  only with `prod --yes`). Run envs-status.sh before it: the start state must
+  be consistent. (From step 5f.)
 
 ---
 
@@ -1758,16 +1863,25 @@ Step 5d - app chart for three environments, app-staging + app-prod:
 Step 5e - promotion dev -> staging -> prod by the pipeline:
 - [x] WSL: 5e pushed; `git pull` → main has 95e2ed4 (Image Updater 1.0.13) and 8506786 (Jenkins spec.info)
 - [x] Run #1 `bash scripts/demo/jenkins-promote.sh` (build #38): dev part OK (1.0.13 live, 343 s); "Promote to staging" REFUSED by the single-read gate (app-dev Progressing) - nothing committed, staging/prod 1.0.11, build FAILURE; build #39 NOT_BUILT (loop guard). See Step 5e Problem / Fix (live)
-- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (72 PASS, incl. the gate tests)
-- [ ] WSL: push the fix (Jenkinsfile + ci/ are read per build - no Jenkins restart)
-- [ ] WSL: `bash scripts/demo/jenkins-status.sh` → PASS incl. the 4 parameters with defaults (if one is missing: restart Jenkins - JCasC)
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version 1.0.13` → PASS (no build stages; gate waits if app-dev is Progressing; staging + prod 1.0.13; spec.info; [skip ci] commits; no build started); Slack SUCCESS
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --no-prod` → PASS (new version on dev + staging; prod 1.0.13; "[Promote to prod] skipped: PROMOTE_TO_PROD=false")
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <that version>` → PASS (prod gets it)
-- [ ] WSL: `bash scripts/demo/jenkins-promote-fail.sh` → PASS (build FAILURE; DEMO line; staging rolled back; prod untouched; version not in ignoreTags); Slack "DEMO (DEMO_FAIL_STAGING) - :warning: Stage "Promote to staging" failed ..."
-- [ ] WSL: `bash scripts/demo/jenkins-promote.sh --version <the version dev runs>` → PASS (all three level again)
-- [ ] Jenkins UI: Build with Parameters, PROMOTE_VERSION=1.0.1 → FAILURE in Prepare ("refused"), Slack PROMOTE_BLOCKED, no new commit on main
-- [ ] WSL: regression: `bash scripts/demo/jenkins-rollback.sh` → PASS (dev rollback as before; staging/prod unchanged: envs-status.sh)
-- [ ] WSL: argocd-status.sh, image-updater-status.sh, envs-status.sh, jenkins-status.sh → PASS
-- [ ] Proxmox: VM snapshot `group5e-done`
+- [x] WSL: gate fix ade3f23 pushed (Jenkinsfile + ci/ are read per build - no Jenkins restart); build #40 NOT_BUILT (pollSCM saw the push, [skip ci])
+- [x] WSL: `bash scripts/demo/jenkins-promote.sh --version 1.0.13` (build #41) → PASS: staging gate passed after 1 s, prod gate WAITED 63 s (the fix working live), staging + prod 1.0.13; #42 NOT_BUILT
+- [x] WSL: `bash scripts/demo/jenkins-promote.sh --no-prod` (build #43) → PASS: 1.0.14 on dev + staging, "[Promote to prod] skipped: PROMOTE_TO_PROD=false", prod stayed 1.0.13 (spec.info unchanged); #44 NOT_BUILT
+- [x] WSL: `bash scripts/demo/jenkins-promote-fail.sh` (build #45) → PASS: 1.0.15 passed dev; DEMO line; staging health check failed on purpose; ROLLBACK of app-staging to 1.0.14 (restore commit b276a75) passed the real health check; "Promote to prod" skipped; build FAILURE; dev keeps 1.0.15, not in ignoreTags; prod untouched on 1.0.13
+- [x] WSL: `bash scripts/demo/jenkins-promote.sh --version 1.0.15` (build #47) → PASS: all three environments on 1.0.15; #48 NOT_BUILT
+- [ ] Jenkins UI: Build with Parameters, PROMOTE_VERSION=1.0.1 → FAILURE in Prepare ("refused"), Slack PROMOTE_BLOCKED, no new commit on main - result: (pending)
+- [x] WSL: regression `bash scripts/demo/jenkins-rollback.sh` (build #49) → PASS: broken 1.0.16, rollback 1/2 a28ed86 + 2/2 211d583, app-dev back on 1.0.15, staging/prod unchanged; `envs-status.sh` → PASS (36)
+- [x] WSL: argocd-status.sh, image-updater-status.sh, jenkins-status.sh (incl. the 4 parameters) → PASS
+- [x] Proxmox: VM snapshot `group5e-done`
+- [x] Committed as b83e1c1 (5e) + ade3f23 (gate fix)
+
+Step 5f - password rotation through Vault (one demo):
+- [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (75 PASS, incl. the 2 rotation checks of section 12)
+- [ ] WSL: push (only scripts and docs - no Jenkins restart, no ArgoCD change)
+- [ ] WSL: `bash scripts/demo/secret-rotation.sh prod` → REFUSED, exit 1, nothing contacted
+- [ ] WSL: `bash scripts/demo/envs-status.sh` → PASS (start state)
+- [ ] WSL: `bash scripts/demo/secret-rotation.sh` (staging) → PASS; measured: Secrets __ s, PostgreSQL role __ s, file in pod __ s, total __ s
+- [ ] WSL: `bash scripts/demo/secret-rotation.sh dev` → PASS; measured: Secrets __ s, role __ s, file __ s, total __ s
+- [ ] WSL: `bash scripts/demo/secret-rotation.sh staging --no-force` → PASS; ESO found the change by itself after __ s (refreshInterval 1m), total __ s
+- [ ] WSL: afterwards `envs-status.sh`, `db-secrets.sh`, `argocd-status.sh` → PASS (all consistent with the new passwords; the force-sync annotation leaves the Applications Synced)
+- [ ] Proxmox: VM snapshot `group5f-done`
 - [ ] Committed as ...

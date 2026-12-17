@@ -38,6 +38,14 @@
 #      and path only (checked against vault-init.sh and vault/policies/); the
 #      worst case fits each namespace quota; the Image Updater watches only
 #      app-dev; self-tests with known-bad changes
+#  11. Promotion (Group 5, step 5e): ci/gitops.sh promote/restore against a
+#      throw-away Git repository, the promotion gate of ci/argocd.sh with a
+#      fake argocd, the Jenkinsfile loop guard and names, the demos with
+#      failing tools; self-tests with known-bad copies
+#  12. Password rotation (Group 5, step 5f): scripts/demo/secret-rotation.sh
+#      against a local throw-away Vault and a fake cluster (prod refused
+#      without --yes, the whole chain, old password refused, nothing leaked,
+#      stdin only); self-test with a copy that leaks the password
 # Needs network access to download schemas and the pinned charts (read only).
 # Tools: scripts/install-tools.sh (kubectl, helm v4, argocd, kubeconform;
 # vault; groovy-syntax with --groovy - skipped if missing); python3 with PyYAML;
@@ -1516,6 +1524,200 @@ demos_mutation() {
 try "status demos (envs-status, db-secrets, vault-status, db-status, image-updater-status) reach RESULT: FAIL when every lookup fails" \
   demos_survive_failures
 try "self-test: envs-status.sh with the old unguarded Secret lookup stops before its summary (the 5d bug)" demos_mutation
+
+# --- 12. Password rotation demo (Group 5, step 5f) ----------------------------------------
+section "12. Password rotation: scripts/demo/secret-rotation.sh (local throw-away Vault, fake cluster)"
+# The demo runs against a real Vault (the pinned CLI binary in dev mode:
+# in memory, 127.0.0.1 only, kv v2 at secret/) and a fake kubectl that keeps
+# a small cluster state in files and behaves like the real chain:
+#   annotate externalsecret  -> "ESO" reads Vault, writes the Secret, new
+#                               resourceVersion; in namespace database also
+#                               "CloudNativePG": the role's password and
+#                               passwordStatus.resourceVersion
+#   exec ... backend         -> the password FILE follows its Secret only on
+#                               the 3rd read after a change ("kubelet" delay)
+#   exec -i ... postgres     -> psql login: the password from stdin must equal
+#                               the role's password, else "password
+#                               authentication failed"
+# Both fakes write every command line they get to argv.log. Checks:
+#   - prod without --yes and an unknown argument are refused before any
+#     kubectl or vault command runs (argv.log stays empty)
+#   - staging: RESULT PASS; Vault has a new 48-character password; the
+#     other environments are unchanged; the old password was refused
+#   - prod --yes: accepted and rotated
+#   - no password or token in the output or on any command line; the new
+#     password reached Vault through "password=-" (stdin)
+ROT_DIR="$TMP/rotation"
+ROT_PORT=18296
+ROT_PID=""
+ROT_TOKEN="validate-root-$RANDOM$RANDOM"
+
+rotation_up() {
+  local real_vault i e ns name ns_name
+  real_vault="$(command -v vault)"
+  rm -rf "$ROT_DIR"; mkdir -p "$ROT_DIR/bin" "$ROT_DIR/state"
+  cat > "$ROT_DIR/bin/vault" <<EOF
+#!/usr/bin/env bash
+# vault wrapper (validate.sh): log the command line, then run the real CLI
+printf 'vault %s\n' "\$*" >> "\$FAKE_STATE/argv.log"
+exec "$real_vault" "\$@"
+EOF
+  cat > "$ROT_DIR/bin/kubectl" <<'EOF'
+#!/usr/bin/env bash
+# fake kubectl (validate.sh): a tiny cluster for secret-rotation.sh, state in $FAKE_STATE
+S="$FAKE_STATE"
+printf 'kubectl %s\n' "$*" >> "$S/argv.log"
+env_of() { echo "${1##*-}"; }               # galaxy-db-role-app-staging / gitops-galaxy-db-staging -> staging
+eso_sync() {                                # $1 namespace, $2 ExternalSecret = Secret name
+  local e rv
+  e="$(env_of "$2")"
+  "$REAL_VAULT" kv get -format=json -mount=secret "gitops-galaxy/$e/database" | jq -j '.data.data.password' > "$S/secret.$1.$2"
+  rv=$(( $(cat "$S/rv.$1.$2") + 100 )); echo "$rv" > "$S/rv.$1.$2"
+  echo "2026-12-17T10:00:0$(( rv % 10 ))Z" > "$S/es.$1.$2"
+  if [[ "$1" == database ]]; then           # the operator: ALTER ROLE from the new Secret
+    cp "$S/secret.$1.$2" "$S/role.app_$e"; echo "$rv" > "$S/cnpg.app_$e"
+  fi
+}
+case "$*" in
+  "get pod vault-0 -n vault") exit 0 ;;
+  port-forward*) exec sleep 600 ;;          # Vault already listens on the port
+  "get cluster galaxy-db -n database -o jsonpath={.status.currentPrimary}") printf 'galaxy-db-1' ;;
+  "get cluster galaxy-db -n database -o json")
+    jq -n --arg d "$(cat "$S/cnpg.app_dev")" --arg s "$(cat "$S/cnpg.app_staging")" --arg p "$(cat "$S/cnpg.app_prod")" \
+      '{status: {managedRolesStatus: {passwordStatus: {app_dev: {resourceVersion: $d}, app_staging: {resourceVersion: $s}, app_prod: {resourceVersion: $p}}}}}' ;;
+  "get pods -n app-"*" -l app.kubernetes.io/component=backend -o jsonpath="*) printf 'gitops-galaxy-backend-%s-x1\n' "$(env_of "$4")" ;;
+  "get pods -n "*" -o json")
+    jq -n --arg ns "$4" '{items: [{metadata: {name: ("pod-" + $ns), uid: ("uid-" + $ns)}, status: {containerStatuses: [{restartCount: 0}]}}]}' ;;
+  "get secret "*)
+    case "$7" in
+      *password*) base64 -w0 < "$S/secret.$5.$3" ;;
+      *resourceVersion*) cat "$S/rv.$5.$3" ;;
+      *) exit 99 ;;
+    esac ;;
+  "get externalsecret "*)
+    case "$7" in
+      *refreshTime*) cat "$S/es.$5.$3" ;;
+      *refreshInterval*) printf '1m' ;;
+      *) exit 99 ;;
+    esac ;;
+  "annotate externalsecret "*" --overwrite") eso_sync "$5" "$3" ;;
+  "exec -n app-"*" -c backend -- python -c "*)
+    e="$(env_of "$3")"; app="$S/secret.$3.gitops-galaxy-db-$e"; f="$S/file.$e"
+    if ! cmp -s "$app" "$f"; then
+      n=$(( $(cat "$S/lag.$e" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$S/lag.$e"
+      if (( n >= 3 )); then cp "$app" "$f"; rm -f "$S/lag.$e"; fi
+    fi
+    sha256sum < "$f" | cut -d' ' -f1 ;;
+  "exec -i -n database galaxy-db-1 -c postgres -- bash -c "*)
+    role="${!#}"; IFS= read -r pw || true
+    if [[ "$pw" == "$(cat "$S/role.$role")" ]]; then echo "$role@$role"
+    else echo "psql: error: connection to server at \"127.0.0.1\", port 5432 failed: FATAL:  password authentication failed for user \"$role\""; exit 2; fi ;;
+  *) echo "fake kubectl: unexpected: $*" >&2; exit 99 ;;
+esac
+EOF
+  chmod +x "$ROT_DIR/bin/vault" "$ROT_DIR/bin/kubectl"
+  vault server -dev -dev-root-token-id="$ROT_TOKEN" -dev-listen-address="127.0.0.1:$ROT_PORT" > "$ROT_DIR/server.log" 2>&1 &
+  ROT_PID=$!
+  for ((i = 0; i < 40; i++)); do
+    curl -s -o /dev/null -m 1 "http://127.0.0.1:$ROT_PORT/v1/sys/health" && break
+    sleep 0.25
+  done
+  printf '{"root_token": "%s"}\n' "$ROT_TOKEN" > "$ROT_DIR/vault-init.json"
+  # Seed: every environment consistent (Vault = both Secrets = role = file).
+  for e in dev staging prod; do
+    printf 'old-%s-pw-%s' "$e" "$RANDOM" > "$ROT_DIR/state/seed"
+    VAULT_ADDR="http://127.0.0.1:$ROT_PORT" VAULT_TOKEN="$ROT_TOKEN" "$real_vault" kv put -mount=secret "gitops-galaxy/$e/database" \
+      username="app_$e" dbname="app_$e" host=galaxy-db-rw.database.svc port=5432 password=- < "$ROT_DIR/state/seed" >/dev/null || return 1
+    for ns_name in "database galaxy-db-role-app-$e" "app-$e gitops-galaxy-db-$e"; do
+      read -r ns name <<<"$ns_name"
+      cp "$ROT_DIR/state/seed" "$ROT_DIR/state/secret.$ns.$name"
+      echo 1000 > "$ROT_DIR/state/rv.$ns.$name"
+      echo "2026-12-17T09:00:00Z" > "$ROT_DIR/state/es.$ns.$name"
+    done
+    cp "$ROT_DIR/state/seed" "$ROT_DIR/state/role.app_$e"; echo 1000 > "$ROT_DIR/state/cnpg.app_$e"
+    cp "$ROT_DIR/state/seed" "$ROT_DIR/state/file.$e"
+  done
+  rm -f "$ROT_DIR/state/seed"
+}
+rotation_down() { [[ -n "$ROT_PID" ]] && { kill "$ROT_PID" 2>/dev/null; wait "$ROT_PID" 2>/dev/null; }; ROT_PID=""; }
+
+# rot_pw <env>: the password in the test Vault (test helper only).
+rot_pw() {
+  VAULT_ADDR="http://127.0.0.1:$ROT_PORT" VAULT_TOKEN="$ROT_TOKEN" vault kv get -format=json -mount=secret \
+    "gitops-galaxy/$1/database" | jq -j '.data.data.password'
+}
+# rot_run <script> <args...>: run the demo with the fakes; output in $ROT_DIR/out.log, rc in ROT_RC.
+rot_run() {
+  local script="$1"; shift
+  : > "$ROT_DIR/state/argv.log"
+  ROT_RC=0
+  env -u VAULT_TOKEN -u VAULT_ADDR PATH="$ROT_DIR/bin:$PATH" FAKE_STATE="$ROT_DIR/state" REAL_VAULT="$(command -v vault)" \
+    VAULT_LOCAL_PORT=$ROT_PORT VAULT_INIT_FILE="$ROT_DIR/vault-init.json" ROTATION_POLL_SECONDS=0.2 ROTATION_TIMEOUT=20 \
+    timeout 90 bash "$script" "$@" > "$ROT_DIR/out.log" 2>&1 </dev/null || ROT_RC=$?
+}
+# rot_rotates <script> <env> [args]: one full rotation must PASS and leak nothing.
+rot_rotates() {
+  local script="$1" env="$2" e old new others_before others_after
+  shift 2
+  old="$(rot_pw "$env")"
+  others_before="$(for e in dev staging prod; do [[ "$e" == "$env" ]] || rot_pw "$e"; echo; done)"
+  rot_run "$script" "$env" "$@"
+  new="$(rot_pw "$env")"
+  others_after="$(for e in dev staging prod; do [[ "$e" == "$env" ]] || rot_pw "$e"; echo; done)"
+  if [[ "$ROT_RC" -ne 0 ]] || ! grep -q '^RESULT: PASS' "$ROT_DIR/out.log"; then
+    grep -E '^FAIL|REFUSED|ERROR' "$ROT_DIR/out.log" | head -5 | sed 's/^/    /'; echo "    $env: exit $ROT_RC, expected RESULT: PASS"; return 1
+  fi
+  [[ "${#new}" -eq 48 && "$new" != "$old" ]] || { echo "    $env: Vault has no new 48-character password"; return 1; }
+  [[ "$others_after" == "$others_before" ]] || { echo "    $env: another environment's password changed"; return 1; }
+  grep -q 'password authentication failed' "$ROT_DIR/out.log" || { echo "    $env: the old password was not shown as refused"; return 1; }
+  grep -q "^vault kv patch -mount=secret gitops-galaxy/$env/database password=-$" "$ROT_DIR/state/argv.log" \
+    || { echo "    $env: the new password did not go to Vault through stdin (password=-)"; return 1; }
+  if grep -qF -e "$old" -e "$new" -e "$ROT_TOKEN" "$ROT_DIR/out.log" "$ROT_DIR/state/argv.log"; then
+    echo "    $env: a password or the root token appears in the output or on a command line"; return 1
+  fi
+}
+
+rotation_demo_cases() {
+  rotation_up || { rotation_down; echo "    local Vault did not start"; return 1; }
+  local rc=0
+  rot_run scripts/demo/secret-rotation.sh prod
+  if [[ "$ROT_RC" -ne 1 ]] || ! grep -q '^REFUSED' "$ROT_DIR/out.log" || [[ -s "$ROT_DIR/state/argv.log" ]]; then
+    echo "    prod without --yes: exit $ROT_RC, must be refused before any kubectl/vault command"; rc=1
+  fi
+  rot_run scripts/demo/secret-rotation.sh staging --bogus
+  if [[ "$ROT_RC" -ne 1 ]] || ! grep -q '^usage:' "$ROT_DIR/out.log" || [[ -s "$ROT_DIR/state/argv.log" ]]; then
+    echo "    unknown argument: exit $ROT_RC, must print usage before any kubectl/vault command"; rc=1
+  fi
+  rot_rotates scripts/demo/secret-rotation.sh staging || rc=1
+  rot_rotates scripts/demo/secret-rotation.sh prod --yes || rc=1
+  rotation_down
+  return "$rc"
+}
+# Self-test: a copy that puts the new password on the vault command line
+# (password="$(openssl ...)" instead of the pipe into password=-) must FAIL.
+rotation_mutation() {
+  local m="$TMP/rotation-mut" rc=0
+  mkdir -p "$m/scripts/demo"
+  cp scripts/demo/lib.sh "$m/scripts/demo/"; cp scripts/vault-lib.sh "$m/scripts/"
+  # shellcheck disable=SC2016  # the $ signs are the demo's own code, not to expand here
+  sed 's/^if ! openssl rand -hex 24 | tr -d .\\n. | vault kv patch -mount=secret "$VAULT_PATH" password=- >/if ! vault kv patch -mount=secret "$VAULT_PATH" password="$(openssl rand -hex 24)" >/' \
+    scripts/demo/secret-rotation.sh > "$m/scripts/demo/secret-rotation.sh"
+  # shellcheck disable=SC2016  # literal text to find
+  grep -q 'password="$(openssl rand -hex 24)"' "$m/scripts/demo/secret-rotation.sh" || { echo "    mutation not applied"; return 1; }
+  rotation_up || { rotation_down; echo "    local Vault did not start"; return 1; }
+  if rot_rotates "$m/scripts/demo/secret-rotation.sh" staging >/dev/null; then
+    echo "    not detected: the password on the command line passed the test"; rc=1
+  fi
+  rotation_down
+  return "$rc"
+}
+if command -v vault >/dev/null; then
+  try "secret-rotation.sh: prod refused without --yes; staging + prod --yes rotate (Vault -> Secrets -> role -> pod file), old password refused, other environments unchanged, nothing leaked, stdin only" \
+    rotation_demo_cases
+  try "self-test: that check FAILS for a copy that puts the new password on the vault command line" rotation_mutation
+else
+  skip "secret-rotation.sh checks: vault CLI not installed (bash scripts/install-tools.sh)"
+fi
 
 section "Summary"
 printf '  %s\n' "${RESULTS[@]}"

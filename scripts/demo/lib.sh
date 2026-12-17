@@ -16,6 +16,9 @@
 #                  is Synced/Healthy; prints its last state
 #   finish        - print the summary and the time taken; exit 1 if any check failed
 # Every demo must finish in 60 s or less; finish prints a warning if it did not.
+# A demo that waits for something slower than 60 s by design (e.g. the
+# kubelet's Secret volume sync in secret-rotation.sh) sets DEMO_TARGET_SECONDS
+# to its own, stated target.
 
 # Paths every demo needs: the repo root and the chart.
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -121,7 +124,7 @@ finish() {
   local took=$((SECONDS - DEMO_START)) line
   printf '\n%s== Summary (%d s)%s\n' "$C_BOLD" "$took" "$C_OFF"
   for line in "${DEMO_CHECKS[@]}"; do echo "  $line"; done
-  (( took > 60 )) && echo "  NOTE: took longer than the 60 s target"
+  (( took > ${DEMO_TARGET_SECONDS:-60} )) && echo "  NOTE: took longer than the ${DEMO_TARGET_SECONDS:-60} s target"
   if [[ "$DEMO_FAILED" -eq 0 ]]; then
     printf '%sRESULT: PASS%s\n' "$C_GREEN" "$C_OFF"
   else
