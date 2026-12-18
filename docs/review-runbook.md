@@ -4,8 +4,8 @@ The script for the live review: what to prepare, which demo to run when, what
 to say, what to do when something is slow, and how to get back to the start
 state. Every command runs on the WSL laptop, in the repository root, unless
 the row says otherwise. Requirements and setup: README.md. Why things are
-built this way, and every problem met: docs/build-log.md. Review criteria:
-docs/task/review-criteria.md.
+built this way, and every problem met: docs/build-log.md. Each row of the
+demo order names the review criteria it covers.
 
 Version names used below (each is the next free patch at that moment; the
 demos print the real numbers):
@@ -54,7 +54,7 @@ The demo order has three parts:
    app-dev/staging/prod:** helm-demo, database and vault namespaces,
    read-only checks, and the Q&A.
 
-| Min | Term. | Criterion (review-criteria.md) | Command / UI action | What to show | What to say | Expected | Leaves behind |
+| Min | Term. | Review criterion | Command / UI action | What to show | What to say | Expected | Leaves behind |
 |---|---|---|---|---|---|---|---|
 | 0-2 | T1 | ArgoCD installed (UI, components, CLI); Git integration; Application tracking | `bash scripts/demo/argocd-status.sh`; UI: the `root` Application tree | components ready; every Application Synced/Healthy; developer sees only project gitops-galaxy | "Git on Gitea is the only source of truth. ArgoCD was installed with Helm once; the root Application deploys every Application in argocd/apps/ from Git." | PASS | nothing changed |
 | 2-4 | T1 | Additional features (rotation); external secrets retrieved | `bash scripts/demo/secret-rotation.sh` | the chain with timings; old password refused; same pod UIDs | "Only Vault is written. ESO, the operator and the kubelet carry it; no restart." (measured: 48 s on staging) | 12 PASS | new staging DB password. Runs first: it checks that no pod of any environment is replaced |

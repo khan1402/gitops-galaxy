@@ -89,7 +89,7 @@ flowchart LR
 ├── charts/         the app's Helm chart (charts/gitops-galaxy) with values per environment
 ├── ci/             pipeline helper scripts and the Jenkins build pod (Kaniko, Trivy, tools)
 ├── database/       CloudNativePG cluster values, test Job, Vault SecretStore + ExternalSecrets
-├── docs/           build log (decisions, problems, live tests), review runbook, task text
+├── docs/           build log (decisions, problems, live tests), review runbook
 ├── external-secrets/  values for the External Secrets Operator chart
 ├── infra/          Proxmox VM creation (infra/proxmox/create-vm.sh)
 ├── manifests/      plain manifests: namespaces + quotas, storage, Ingress, Jenkins (cicd)
@@ -101,9 +101,9 @@ flowchart LR
 
 ## Requirements → how they are met
 
-In the order of the task text (docs/task/project-description.md). Demo
-commands run on the WSL laptop; review-specific checks are in
-docs/task/review-criteria.md and docs/review-runbook.md.
+In the wording and order of the task description. Demo commands run on the
+WSL laptop; how each of the review criteria is shown live is in
+docs/review-runbook.md.
 
 | Requirement | How | Files | Demo command |
 |---|---|---|---|

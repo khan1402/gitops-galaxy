@@ -1708,7 +1708,7 @@ before the next; a VM snapshot is taken between steps):
 ### Step 6a - Did
 - README.md (repo root) written for the reviewer: overview with the pinned
   versions, architecture (Mermaid), repository layout, requirement table
-  (wording and order of docs/task/project-description.md, with the demo per
+  (wording and order of the task description, with the demo per
   requirement), setup from zero, after every VM boot, daily operations,
   security notes, validation, troubleshooting (from this log).
 - docs/review-runbook.md: T-30 checklist, a timed demo order (38 min) in an
@@ -1760,6 +1760,15 @@ before the next; a VM snapshot is taken between steps):
   **Fix:** the runbook promotes only versions a build just passed on dev:
   the full-build jenkins-promote-fail.sh, no `--version`. The README states
   the rule (Daily operations, Troubleshooting).
+- **Problem:** README.md, docs/review-runbook.md and this log named
+  the task description and review criteria by their paths in the local task
+  folder. That folder is gitignored (local only), so a reviewer
+  who clones the repository does not have them, and section 13 did not
+  notice (it skipped gitignored paths). **Fix:** the documents say "the task
+  description" / "the review criteria" without a path. Section 13 now counts
+  a gitignored path as missing, except security/secrets/secrets.env and
+  security/secrets/vault-init.json: the documents name those on purpose as
+  files the reader creates. The self-test also names a gitignored file.
 - **Problem:** the ArgoCD values said the ApplicationSet controller "generates
   the staging/prod Applications later"; staging and prod are plain
   Application files. **Fix:** the comment now says it is unused and harmless
