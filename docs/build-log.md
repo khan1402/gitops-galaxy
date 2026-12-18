@@ -1719,17 +1719,51 @@ before the next; a VM snapshot is taken between steps):
   that names a missing script.
 
 ### Step 6a - Decisions
-- **The long pipeline build runs in a second terminal** while the Helm,
-  database, RBAC and Vault demos run in the first one: those demos touch only
-  the namespaces helm-demo, database and vault, never app-dev/staging/prod.
-- **Demo order follows the state each demo leaves:** jenkins-run.sh
-  (all three on the new version N) -> image-updater-patch.sh (dev on N+1,
-  staging BEHIND dev) -> secret-rotation.sh (needs no rollout running: it
-  checks the pods of all environments) -> jenkins-promote-fail.sh --version
-  N+1 (needs staging behind dev) -> jenkins-rollback.sh (dev only).
-- **Promotion success is shown by the normal build** (PROMOTE_TO_PROD
-  defaults to true, so jenkins-run.sh promotes dev -> staging -> prod);
-  jenkins-promote.sh --version is the reset and a spare demo.
+- **Every promotion in the review promotes a version that a pipeline build
+  recorded as passed on dev** (see Step 6a Problem / Fix). Order:
+  1. Minutes 0-9, no build running: the demos that change app-*:
+     secret-rotation.sh (first: it checks that no pod of any environment is
+     replaced), argocd-drift.sh, argocd-prune-last.sh --push, and the Image
+     Updater demos (dev on P).
+  2. Three builds one after the other in the second terminal:
+     - jenkins-run.sh --commit: N = P + 1, promoted to all three;
+     - jenkins-promote-fail.sh without --version: a full build of M, which
+       passes dev; staging fails as DEMO and is restored; prod untouched;
+     - jenkins-rollback.sh: B is broken, dev goes back to M, and "Promote to
+       staging" is skipped.
+- **While a build runs, the first terminal shows only demos that do not
+  touch app-dev/staging/prod:** Helm (helm-demo), database, RBAC, Vault/ESO
+  (read-only) and the Q&A.
+- **Timing:** minutes use the middle of each script's own estimate
+  (jenkins-run.sh 9-12, jenkins-promote-fail.sh 9-12, jenkins-rollback.sh
+  6-9 min): 40 min. With the upper estimates it is about 45 min. Rule: if
+  build 1 ends after minute 21, skip the live promotion failure (show build
+  #45) and go to the rollback, which also shows that a failed version is not
+  promoted.
+- **Reset after the review order:** `jenkins-promote.sh --version M`. The
+  gate accepts M because the rollback recorded "rolled back to M".
+
+### Step 6a - Problem / Fix (offline)
+- **Problem (found in review of the first runbook):** the order used
+  `jenkins-promote-fail.sh --version P` right after image-updater-patch.sh.
+  That would fail at the wrong place.
+  - Prepare (Jenkinsfile, checkPromoteVersion) compares only the tags:
+    `v != env.PREVIOUS_VERSION`, so P passes.
+  - The live gate (`ci/argocd.sh running`) passes too: dev runs P.
+  - `ci/gitops.sh gate_promote` refuses P, because app-dev's "Pipeline
+    result" still says the previous build's version, and the Image Updater
+    never writes spec.info:
+    `if [[ "$result" != "SUCCESS: $P_VERSION live"* && "$result" != *" rolled back to $P_VERSION" ]]`.
+  - The build would end FAILURE with nothing promoted, not with the staging
+    DEMO failure.
+
+  **Fix:** the runbook promotes only versions a build just passed on dev:
+  the full-build jenkins-promote-fail.sh, no `--version`. The README states
+  the rule (Daily operations, Troubleshooting).
+- **Problem:** the ArgoCD values said the ApplicationSet controller "generates
+  the staging/prod Applications later"; staging and prod are plain
+  Application files. **Fix:** the comment now says it is unused and harmless
+  (no ApplicationSet objects exist).
 
 ## Review runbook notes
 Collected for the final README.

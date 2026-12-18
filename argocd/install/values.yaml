@@ -195,7 +195,10 @@ server:
     limits: { cpu: 500m, memory: 256Mi }
 
 applicationSet:
-  # Kept on: generates the staging/prod Applications later (Prompt 3).
+  # Not used: app-staging and app-prod are plain Application files
+  # (argocd/apps/app-staging.yaml, app-prod.yaml), and no ApplicationSet
+  # object exists. Harmless: the controller only watches ApplicationSets.
+  # Left as installed: removing it would mean a new ArgoCD Helm upgrade.
   replicas: 1
   resources:
     requests: { cpu: 50m, memory: 64Mi }

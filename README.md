@@ -217,7 +217,7 @@ checks the RBAC limit. The status demos one by one:
 | Task | Command | What to expect |
 |---|---|---|
 | Normal release | push a change to `main` on Gitea (or `bash scripts/demo/jenkins-run.sh --commit`) | Polling starts a build within a minute. It publishes X.Y.Z, the Image Updater commits it, dev runs it, then Jenkins promotes it to staging and prod. Slack reports the result. About 9-12 min. |
-| Promote a version without a build | Jenkins "Build with Parameters": `PROMOTE_VERSION=X.Y.Z`, or `bash scripts/demo/jenkins-promote.sh --version X.Y.Z` | Only the version app-dev runs is accepted. Any other version fails in Prepare ("PROMOTE_VERSION refused"). About 3-5 min. |
+| Promote a version without a build | Jenkins "Build with Parameters": `PROMOTE_VERSION=X.Y.Z`, or `bash scripts/demo/jenkins-promote.sh --version X.Y.Z` | Accepted only for the version app-dev runs (else FAILURE in Prepare, "PROMOTE_VERSION refused"), and only if a pipeline build recorded it as passed on dev (spec.info "Pipeline result" `SUCCESS: X.Y.Z live...` or `... rolled back to X.Y.Z`), else the gate of "Promote to staging" refuses it. About 3-5 min. |
 | Stop after staging | `PROMOTE_TO_PROD=false`, or `bash scripts/demo/jenkins-promote.sh --no-prod` | prod keeps its version; the log says "[Promote to prod] skipped". |
 | Rollback | automatic in the pipeline (demo: `bash scripts/demo/jenkins-rollback.sh`) | A failed version on dev is added to the Image Updater's ignoreTags and the tags go back (two `[skip ci]` commits). On staging/prod one restore commit brings back the previous version. The build ends FAILURE with "ROLLBACK SUCCEEDED". |
 | Rotate a database password | `bash scripts/demo/secret-rotation.sh` (staging; `dev`; `prod --yes`) | New password in Vault only; both Secrets in ~1 s, PostgreSQL in 5-6 s, the file in the running pod in 39-72 s; the old password is refused; no pod restarts. |
@@ -283,5 +283,6 @@ docs/build-log.md).
 | "Promote to staging" refused at once while app-dev was Progressing (build #38) | the gate read the app once; the HPA reports Progressing after a rollout | fixed: the gate waits up to 180 s; the failure reason shows the last state |
 | `argocd-status.sh` "app-dev runs the newest commit" fails right after a push | ArgoCD polls Gitea only every ~30 s | the script requests a refresh and waits up to 40 s; run it again |
 | A `[skip ci]` commit started a full build (build #10) | Jenkins' change log cuts titles at 72 characters | fixed: the loop guard reads the full commit message |
+| `PROMOTE_VERSION=X.Y.Z` passes Prepare but "Promote to staging" is refused | dev runs X.Y.Z because the Image Updater deployed it (e.g. image-updater-patch.sh); no pipeline build recorded it as passed | promote only a version a build passed: run a build (`bash scripts/demo/jenkins-run.sh`), then promote its version |
 | `helm-values-demo.sh` takes longer than 60 s | the first run downloads the images to the node | run it once before the review |
 | The Image Updater checked but never updated (`images_considered=0`) | the configured image did not match a live image of the Application | see docs/build-log.md, Group 3 |
