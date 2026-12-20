@@ -29,7 +29,7 @@ spec:
     - name: Pipeline build
       value: "#60 version 1.0.19"
     - name: Pipeline result
-      value: "PROMOTING: 1.0.19 from dev (build #60)"
+      value: "SUCCESS: 1.0.19 live on staging (promoted from dev)"
   # Requirement: app deployed through an AppProject that limits source,
   # destinations and resource kinds (argocd/projects/gitops-galaxy.yaml).
   project: gitops-galaxy
