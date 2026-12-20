@@ -89,7 +89,7 @@ flowchart LR
 ├── charts/         the app's Helm chart (charts/gitops-galaxy) with values per environment
 ├── ci/             pipeline helper scripts and the Jenkins build pod (Kaniko, Trivy, tools)
 ├── database/       CloudNativePG cluster values, test Job, Vault SecretStore + ExternalSecrets
-├── docs/           build log (decisions, problems, live tests), review runbook
+├── docs/           build log (decisions, problems, live tests)
 ├── external-secrets/  values for the External Secrets Operator chart
 ├── infra/          Proxmox VM creation (infra/proxmox/create-vm.sh)
 ├── manifests/      plain manifests: namespaces + quotas, storage, Ingress, Jenkins (cicd)
@@ -102,8 +102,7 @@ flowchart LR
 ## Requirements → how they are met
 
 In the wording and order of the task description. Demo commands run on the
-WSL laptop; how each of the review criteria is shown live is in
-docs/review-runbook.md.
+WSL laptop; each demo prints PASS/FAIL per check.
 
 | Requirement | How | Files | Demo command |
 |---|---|---|---|
@@ -112,7 +111,7 @@ docs/review-runbook.md.
 | Custom Kubernetes Job that tests the database | Job connects, creates a table, inserts, selects; also an ArgoCD PostSync hook | database/test-job.yaml | `bash scripts/demo/db-test-job.sh` |
 | Helm chart for the app (backend + frontend, Deployments, Services, ConfigMaps) | One chart with both components, Ingress, HPA, a post-install/upgrade hook and a `helm test` pod | charts/gitops-galaxy/ | `bash scripts/demo/helm-test.sh` |
 | Configurable image versions, resource limits, environment variables | values.yaml holds every parameter; example override files | charts/gitops-galaxy/values.yaml, charts/gitops-galaxy/ci/ | `bash scripts/demo/helm-values-demo.sh` |
-| Templating for different environments | `_helpers.tpl` names and labels; values files per environment | charts/gitops-galaxy/templates/_helpers.tpl, charts/gitops-galaxy/values-*.yaml | `helm template` dev vs prod (docs/review-runbook.md, Q&A) |
+| Templating for different environments | `_helpers.tpl` names and labels; values files per environment | charts/gitops-galaxy/templates/_helpers.tpl, charts/gitops-galaxy/values-*.yaml | `helm template` dev vs prod (command below the table) |
 | Helm rollback (review criterion) | Broken revision (bad readiness probe), then `helm rollback` in namespace helm-demo | scripts/demo/helm-rollback.sh | `bash scripts/demo/helm-rollback.sh` |
 | Deploy ArgoCD with Helm; UI and CLI | Bootstrap install with the official chart; UI through Ingress, CLI with `--grpc-web` | scripts/install-argocd.sh, argocd/install/values.yaml | `bash scripts/demo/argocd-status.sh` |
 | Connect the Git repository | Read-only Gitea token in the Secret `repo-gitops-galaxy` (namespace argocd, from secrets.env) | scripts/create-secrets.sh | `bash scripts/demo/argocd-status.sh` |
@@ -138,6 +137,15 @@ docs/review-runbook.md.
 | Extra: pipeline deploys to all environments, staging before prod | Stages "Promote to staging" and "Promote to prod" with a live + Git gate; a failure restores the previous version | Jenkinsfile, ci/gitops.sh | `bash scripts/demo/jenkins-promote.sh --version X.Y.Z`, `bash scripts/demo/jenkins-promote-fail.sh` |
 | Bonus: password rotation | New password in Vault only; it reaches PostgreSQL and the running pod without a restart | scripts/demo/secret-rotation.sh | `bash scripts/demo/secret-rotation.sh` |
 | Bonus: loop guard, Slack, offline validation | Bot and `[skip ci]` commits start no build; results in Slack; scripts/validate.sh | Jenkinsfile, ci/notify.sh, scripts/validate.sh | `bash scripts/demo/jenkins-loop-guard.sh --push` |
+
+Dev vs prod from the same chart (offline, no cluster needed). It shows the
+differences: replicas, environment name, database Secret, resource limits,
+and the prune-demo ConfigMap (dev only):
+
+```bash
+diff <(helm template gitops-galaxy charts/gitops-galaxy -n app-dev -f charts/gitops-galaxy/values-dev.yaml -f charts/gitops-galaxy/values-dev-images.yaml) \
+     <(helm template gitops-galaxy charts/gitops-galaxy -n app-prod -f charts/gitops-galaxy/values-prod.yaml -f charts/gitops-galaxy/values-prod-images.yaml)
+```
 
 The bonus features do not change the default behaviour. The demo failures
 are switched on only by pipeline parameters (`DEMO_BROKEN`,
@@ -260,7 +268,7 @@ After a demo that commits through a bot (Image Updater, Jenkins), run
   third-party charts, AppProject fences, the ArgoCD RBAC policy, the pipeline
   scripts against a throw-away Git repository, the Vault scripts against a
   throw-away Vault, database and pg_hba consistency, environments, promotion,
-  password rotation, and the paths named in this README and the runbook.
+  password rotation, and the paths named in this README.
   Self-tests prove that the checks fail on known-bad copies.
 - `bash scripts/validate.sh --live` also runs the read-only status demos
   against the cluster.

@@ -1711,12 +1711,13 @@ before the next; a VM snapshot is taken between steps):
   (wording and order of the task description, with the demo per
   requirement), setup from zero, after every VM boot, daily operations,
   security notes, validation, troubleshooting (from this log).
-- docs/review-runbook.md: T-30 checklist, a timed demo order (38 min) in an
-  order where each demo leaves the next one's start state, fallbacks, a Q&A
-  cheat sheet, and a reset section.
-- scripts/validate.sh section 13: every `scripts/...` path named in
-  README.md and docs/review-runbook.md must exist; self-test with a copy
-  that names a missing script.
+- A private review checklist (T-30 checklist, timed demo order, fallbacks,
+  Q&A, reset) was written and is kept outside the repository; it is not part
+  of the deliverables. The decisions below are the ones it follows.
+- scripts/validate.sh section 13: every repository path and script named in
+  README.md must exist; self-test with a copy that names a missing script.
+  (It first also checked the private checklist while that was in the
+  repository.)
 
 ### Step 6a - Decisions
 - **Every promotion in the review promotes a version that a pipeline build
@@ -1744,7 +1745,8 @@ before the next; a VM snapshot is taken between steps):
   gate accepts M because the rollback recorded "rolled back to M".
 
 ### Step 6a - Problem / Fix (offline)
-- **Problem (found in review of the first runbook):** the order used
+- **Problem (found in review of the first version of the private review
+  checklist):** the order used
   `jenkins-promote-fail.sh --version P` right after image-updater-patch.sh.
   That would fail at the wrong place.
   - Prepare (Jenkinsfile, checkPromoteVersion) compares only the tags:
@@ -1757,10 +1759,11 @@ before the next; a VM snapshot is taken between steps):
   - The build would end FAILURE with nothing promoted, not with the staging
     DEMO failure.
 
-  **Fix:** the runbook promotes only versions a build just passed on dev:
+  **Fix:** the review order promotes only versions a build just passed on dev:
   the full-build jenkins-promote-fail.sh, no `--version`. The README states
   the rule (Daily operations, Troubleshooting).
-- **Problem:** README.md, docs/review-runbook.md and this log named
+- **Problem:** README.md, the private review checklist (then still in the
+  repository) and this log named
   the task description and review criteria by their paths in the local task
   folder. That folder is gitignored (local only), so a reviewer
   who clones the repository does not have them, and section 13 did not
@@ -1963,8 +1966,8 @@ Step 5f - password rotation through Vault (one demo):
 - [x] Committed as f33c365
 
 ### Group 6
-Step 6a - README, review runbook, path check:
+Step 6a - README, path check (the review checklist is private, outside the repository):
 - [ ] WSL: `bash scripts/validate.sh` → RESULT: PASS (77 PASS, incl. section 13)
-- [ ] WSL: read README.md and docs/review-runbook.md on Gitea (Mermaid diagram renders, links work)
-- [ ] WSL: dry run of docs/review-runbook.md against the clock; note the real minutes per row
+- [ ] WSL: read README.md on Gitea (Mermaid diagram renders, links work)
+- [ ] WSL: dry run of the private review checklist against the clock; note the real minutes per row
 - [ ] Committed as ...

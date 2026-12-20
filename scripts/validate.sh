@@ -47,7 +47,7 @@
 #      without --yes, the whole chain, old password refused, nothing leaked,
 #      stdin only); self-test with a copy that leaks the password
 #  13. Documentation (Group 6): every repository path and script name in
-#      README.md and docs/review-runbook.md exists in a clone (a gitignored
+#      README.md exists in a clone (a gitignored
 #      path counts as missing); self-test with a copy that names a missing
 #      script, a missing values file and a gitignored file
 # Needs network access to download schemas and the pinned charts (read only).
@@ -1723,8 +1723,8 @@ else
   skip "secret-rotation.sh checks: vault CLI not installed (bash scripts/install-tools.sh)"
 fi
 
-# --- 13. Paths named in the README and the review runbook (Group 6) ----------------------------
-section "13. Documentation: every path and script named in README.md and docs/review-runbook.md exists"
+# --- 13. Paths named in the README (Group 6) --------------------------------------------------
+section "13. Documentation: every path and script named in README.md exists"
 # doc_paths_exist <file>...: every repository path in the text (argocd/...,
 # charts/..., ci/..., database/..., docs/..., external-secrets/..., infra/...,
 # manifests/..., scripts/..., security/..., vault/..., app/...; globs such as
@@ -1785,7 +1785,7 @@ doc_paths_mutation() {
     grep -q "$p" "$TMP/doc-mut.log" || { echo "    the check did not name $p"; return 1; }
   done
 }
-try "README.md and docs/review-runbook.md name only paths and scripts that exist" doc_paths_exist README.md docs/review-runbook.md
+try "README.md names only paths and scripts that exist" doc_paths_exist README.md
 try "self-test: that check FAILS for a copy that names a missing script, a missing values file and a gitignored file" doc_paths_mutation
 
 section "Summary"
