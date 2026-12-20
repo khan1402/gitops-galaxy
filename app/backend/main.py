@@ -81,3 +81,4 @@ def health():
     """Cheap 'am I alive?' check used by the Kubernetes probes and the Helm test."""
     return {"status": "ok", "version": APP_VERSION}
 # review: pipeline trigger 2026-12-20_12:38:09
+# review: pipeline trigger 2026-12-20_12:53:41
