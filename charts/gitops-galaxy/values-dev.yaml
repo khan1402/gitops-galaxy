@@ -39,4 +39,4 @@ database:
 # generation between "a" and "b" in a commit; keep the line format as it is.
 pruneDemo:
   enabled: true
-  generation: "a"
+  generation: "b"
